@@ -1,0 +1,11 @@
+0x10032331C   ldr      x2, [x8, #0xab0]     ; selector "_centerHUDDefaultFrame"
+0x10032332C   ldr      x2, [x8, #0xac0]     ; selector "_centerHUDMinimalObstructionFrame"
+0x100323350   add      x1, x1, #0xab8       ; selector "_centerHUDHardwareFrame"
+0x1003233BC   bl       _objc_msgSend$_centerHUDDefaultFrame 
+0x100323424   bl       _objc_msgSend$_centerHUDMinimalObstructionFrame 
+0x10032348C   bl       _objc_msgSend$_centerHUDHardwareFrame 
+0x10032349C   add      x1, x1, #0xb28       ; selector "_supportsNonCompositingGainMapMode"
+0x100323510   add      x1, x1, #0xae8       ; selector "_isSafeAperture"
+0x1003235A8   bl       _objc_msgSend$_isSafeAperture 
+0x100323650   bl       _objc_msgSend$_notchFrame 
+0x1003D5398   bl       _$s18ActivityUIServices28SystemApertureMetricsRequestC15obstructionSize0G9TopMargin08expandedeF0014compactLeadingeF00l8TrailingeF007minimaleF0ACSo6CGSizeV_12CoreGraphics7CGFloatVAA0a4ItemeF0CA3Ptcfc 

@@ -1,0 +1,22 @@
+/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit
+-[NSScreen safeAreaInsets] {NSEdgeInsets=dddd}16@0:8
+-[NSScreen _isSafeAperture] B16@0:8
+-[NSScreen _centerHUDDefaultFrame] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+-[NSScreen _centerHUDHardwareFrame] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+-[NSScreen _centerHUDMinimalObstructionFrame] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+-[NSScreen _notchFrame] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+-[NSScreen _notchFrameForSpace:] {CGRect={CGPoint=dd}{CGSize=dd}}24@0:8Q16
+-[NSScreen _safeAreaFrame] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+-[NSScreen auxiliaryTopLeftArea] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+-[NSScreen auxiliaryTopRightArea] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+/System/Library/PrivateFrameworks/MenuBarClient.framework/Versions/A/MenuBarClient
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC init] @16@0:8
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC displayUUID] @16@0:8
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC .cxx_destruct] v16@0:8
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC initWithCoder:] @24@0:8@16
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC encodeWithCoder:] v24@0:8@16
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC inertPillFrame] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC inertPillResizeSpring] @16@0:8
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC initWithDisplayUUID:obstructionFrame:obstructionResizeSpring:inertPillFrame:inertPillResizeSpring:] @104@0:8@16{CGRect={CGPoint=dd}{CGSize=dd}}24@56{CGRect={CGPoint=dd}{CGSize=dd}}64@96
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC obstructionFrame] {CGRect={CGPoint=dd}{CGSize=dd}}16@0:8
+-[MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC obstructionResizeSpring] @16@0:8

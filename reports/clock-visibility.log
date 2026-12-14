@@ -1,0 +1,14 @@
+2026-12-13 23:39:06.157 I  MenuBarAgent[69082:83a0a] [com.apple.menubar:scenes] Scene foreground changed for sceneID: ComponentSceneID(B95E8C7F), role: integratedExpanded, isForeground: false
+2026-12-13 23:39:06.167 I  MenuBarAgent[69082:83a0a] [com.apple.menubar:scenes] Scene foreground changed for sceneID: ComponentSceneID(A644F2D0), role: integratedMinimal, isForeground: false
+2026-12-13 23:39:06.169 Df MenuBarAgent[69082:8691d] [com.apple.FrontBoard:ProcessScene] [0x7cfedea880:com.apple.MenuBarAgent.SceneWorkspace.Default:liveactivity-B95E8C7F-B213-4FA8-9905-D79838E38C6A] Scene action [Create Inactive][0x8cc] completed with success: 1
+2026-12-13 23:39:06.176 I  MenuBarAgent[69082:83a0a] [com.apple.menubar:scenes] Scene foreground changed for sceneID: ComponentSceneID(CF6F3008), role: integratedCompactTrailing, isForeground: false
+2026-12-13 23:39:06.176 I  ClockAngel[69238:83ff0] [com.apple.AppKit:Scene] Created scene liveactivity-B95E8C7F-B213-4FA8-9905-D79838E38C6A of class NSHostedViewScene
+2026-12-13 23:39:06.181 I  MenuBarAgent[69082:83a0a] [com.apple.menubar:scenes] Scene foreground changed for sceneID: ComponentSceneID(28FF5566), role: integratedCompactLeading, isForeground: false
+2026-12-13 23:39:06.182 Df MenuBarAgent[69082:8691d] [com.apple.FrontBoard:ProcessScene] [0x7cfede8f00:com.apple.MenuBarAgent.SceneWorkspace.Default:liveactivity-A644F2D0-F8F0-4D96-8A7D-9910428808B5] Scene action [Create Inactive][0xbc2b] completed with success: 1
+2026-12-13 23:39:06.189 I  ClockAngel[69238:83ff0] [com.apple.AppKit:Scene] Created scene liveactivity-A644F2D0-F8F0-4D96-8A7D-9910428808B5 of class NSHostedViewScene
+2026-12-13 23:39:06.193 Df MenuBarAgent[69082:8691d] [com.apple.FrontBoard:ProcessScene] [0x7cfedea1c0:com.apple.MenuBarAgent.SceneWorkspace.Default:liveactivity-CF6F3008-B988-4E09-A94E-9D510DF1D43A] Scene action [Create Inactive][0x3178] completed with success: 1
+2026-12-13 23:39:06.197 I  ClockAngel[69238:83ff0] [com.apple.AppKit:Scene] Created scene liveactivity-CF6F3008-B988-4E09-A94E-9D510DF1D43A of class NSHostedViewScene
+2026-12-13 23:39:06.198 Df MenuBarAgent[69082:8691b] [com.apple.FrontBoard:ProcessScene] [0x7cfedea580:com.apple.MenuBarAgent.SceneWorkspace.Default:liveactivity-28FF5566-9371-4FF3-9741-90F9090EE735] Scene action [Create Inactive][0x5969] completed with success: 1
+2026-12-13 23:39:06.200 I  ClockAngel[69238:83ff0] [com.apple.AppKit:Scene] Created scene liveactivity-28FF5566-9371-4FF3-9741-90F9090EE735 of class NSHostedViewScene
+2026-12-13 23:38:36.483 I  MenuBarAgent[69082:83a0a] [com.apple.menubar:scenes] Scene foreground changed for sceneID: ComponentSceneID(A2130466), role: SystemBannerSceneRoleIntegratedExpanded, isForeground: true
+2026-12-13 23:39:47.333 I  MenuBarAgent[69082:83a0a] [com.apple.menubar:scenes] Scene foreground changed for sceneID: ComponentSceneID(AA114B06), role: SystemBannerSceneRoleIntegratedExpanded, isForeground: true

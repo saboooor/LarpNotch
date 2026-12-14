@@ -1,0 +1,108 @@
+0x1003D5238 mov x21, x20
+0x1003D523C mov x22, x0
+0x1003D5240 bl 0x1003d8168
+0x1003D5244 and w19, w0, #0xff
+0x1003D5248 bl 0x1003da38c
+0x1003D524C ldrb w8, [x20, x8]
+0x1003D5250 tst w19, #0xff
+0x1003D5254 ccmp w8, #0x3, #0x0, ne
+0x1003D5258 mov w8, #0x20
+0x1003D525C csel x8, x8, xzr, eq
+0x1003D5260 add x9, x22, x8
+0x1003D5264 ldr q0, [x9, #0x10]
+0x1003D5268 str q0, [sp]
+0x1003D526C ldr d11, [x9, #0x8]
+0x1003D5270 mov w0, #0x3
+0x1003D5274 mov x1, x22
+0x1003D5278 bl 0x1003d55e0
+0x1003D527C mov.16b v10, v0
+0x1003D5280 mov x0, #0x0
+0x1003D5284 bl _$s18ActivityUIServices0A18ItemMetricsRequestCMa
+0x1003D5288 mov x24, x0
+0x1003D528C add x8, sp, #0x18
+0x1003D5290 mov w0, #0x4
+0x1003D5294 mov x20, x22
+0x1003D5298 bl 0x1002d3cfc
+0x1003D529C mov w0, #0x4
+0x1003D52A0 bl 0x1003da2c4
+0x1003D52A4 ldr d8, [x22, #0x40]
+0x1003D52A8 add x1, sp, #0x18
+0x1003D52AC mov w0, #0x4
+0x1003D52B0 bl 0x1003da04c
+0x1003D52B4 mov x23, x0
+0x1003D52B8 ldr q0, [sp]
+0x1003D52BC mov.16b v1, v10
+0x1003D52C0 bl _$s11MacSystemUI4SizeV1doiyA2C_SdtFZ
+0x1003D52C4 str q0, [sp]
+0x1003D52C8 mov d9, v0[1]
+0x1003D52CC fdiv d10, d11, d10
+0x1003D54AC stp q4, q0, [x23, #0x50]
+0x1003D54B0 add x1, sp, #0xb0
+0x1003D54B4 mov x0, x22
+0x1003D54B8 mov x2, x21
+0x1003D54BC bl 0x1003da9a4
+0x1003D54C0 mov x20, x0
+0x1003D54C4 mov x25, x1
+0x1003D54C8 and w26, w2, #0xff
+0x1003D54CC add x1, sp, #0xb0
+0x1003D54D0 mov x0, x22
+0x1003D54D4 mov.16b v0, v9
+0x1003D54D8 mov x2, x21
+0x1003D54DC bl 0x1003daa38
+0x1003D54E0 mov x23, x0
+0x1003D54E4 mov x22, x1
+0x1003D54E8 mov x24, x2
+0x1003D54EC fmov d9, x20
+0x1003D54F0 cmp w26, #0x1
+0x1003D54F4 b.ne 0x1003d5518
+0x1003D54F8 fmov d10, x25
+0x1003D54FC mov x0, #0x0
+0x1003D5500 bl _$s18ActivityUIServices20SizeDimensionRequestCMa
+0x1003D5504 mov.16b v0, v9
+0x1003D5508 mov.16b v1, v10
+0x1003D550C mov x20, x0
+0x1003D5510 bl _$s18ActivityUIServices20SizeDimensionRequestC7dynamic3min3maxAC12CoreGraphics7CGFloatV_AItFZTj
+0x1003D5514 b 0x1003d552c
+0x1003D5518 mov x0, #0x0
+0x1003D551C bl _$s18ActivityUIServices20SizeDimensionRequestCMa
+0x1003D5520 mov.16b v0, v9
+0x1003D5524 mov x20, x0
+0x1003D5528 bl _$s18ActivityUIServices20SizeDimensionRequestC5fixedyAC12CoreGraphics7CGFloatVFZTj
+0x1003D552C mov x21, x0
+0x1003DA9A4 mov x8, x1
+0x1003DA9A8 ands w10, w2, #0xff
+0x1003DA9AC b.eq 0x1003daa28
+0x1003DA9B0 and w9, w0, #0xff
+0x1003DA9B4 cmp w10, #0x1
+0x1003DA9B8 b.ne 0x1003daa08
+0x1003DA9BC cmp w9, #0x3
+0x1003DA9C0 b.ne 0x1003daa28
+0x1003DA9C4 ldp d0, d1, [x8]
+0x1003DA9C8 ldrb w8, [x8, #0x10]
+0x1003DA9CC adrp x9, 533 ; 0x1005ef000
+0x1003DA9D0 ldr d2, [x9, #0x2e8]
+0x1003DA9D4 fcmp d0, d2
+0x1003DA9D8 fcsel d2, d2, d0, ls
+0x1003DA9DC cmp w8, #0x1
+0x1003DA9E0 fcsel d1, d1, d0, eq
+0x1003DA9E4 fcmp d1, d2
+0x1003DA9E8 fcsel d0, d1, d2, mi
+0x1003DA9EC fcmp d0, d1
+0x1003DA9F0 fmov x1, d1
+0x1003DA9F4 and x8, x1, #0x7ff0000000000000
+0x1003DA9F8 mov x9, #0x7ff0000000000000
+0x1003DA9FC ccmp x8, x9, #0x4, eq
+0x1003DAA00 b.ne 0x1003daa34
+0x1003DAA04 b 0x1003daad8
+0x1003DAA08 sub w9, w9, #0x3
+0x1003DAA0C cmp w9, #0x2
+0x1003DAA10 b.hs 0x1003daa28
+0x1003DAA14 mov x1, #0x0
+0x1003DAA18 mov w2, #0x0
+0x1003DAA1C mov x0, #0x600000000000
+0x1003DAA20 movk x0, #0x4077, lsl #48
+0x1003DAA24 ret
+0x1003DAA28 ldp x0, x1, [x8]
+0x1003DAA2C ldrb w2, [x8, #0x10]
+0x1003DAA30 ret
+0x1003DAA34 b 0x1003daac8

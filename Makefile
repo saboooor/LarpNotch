@@ -1,0 +1,98 @@
+CC := xcrun clang
+FLAGS := -arch arm64e -fobjc-arc -fvisibility=hidden -Wall -Wextra -Werror -O2 -Isrc
+LIBS := -framework AppKit -framework Foundation -framework QuartzCore
+ACTIVITY := -F$(shell xcrun --show-sdk-path)/System/Library/PrivateFrameworks -weak_framework ActivityUIServices
+CORE := src/Config.m src/ScreenHooks.m
+DYLIB := build/LarpNotch.dylib
+DAEMON := build/LarpNotchDaemon
+APP := build/LarpNotch.app
+APP_BIN := $(APP)/Contents/MacOS/LarpNotch
+APP_RES := $(APP)/Contents/Resources
+SDK_VER := $(shell xcrun --sdk macosx --show-sdk-version)
+
+.PHONY: all app daemon install uninstall clean test
+.DELETE_ON_ERROR:
+all: $(APP)
+
+app: $(APP)
+
+daemon: $(DAEMON)
+
+install: $(APP)
+	rm -rf /Applications/LarpNotch.app
+	ditto $(APP) /Applications/LarpNotch.app
+	sudo /Applications/LarpNotch.app/Contents/MacOS/LarpNotch --install
+
+uninstall:
+	sudo /Applications/LarpNotch.app/Contents/MacOS/LarpNotch --uninstall || true
+	rm -rf /Applications/LarpNotch.app
+
+build:
+	mkdir -p $@
+
+$(DYLIB): src/Entry.m src/ExpandedWidth.m src/CornerHooks.m src/NowPlayingHooks.m src/ActivityMetrics.h $(CORE) src/LarpNotch.h Makefile | build
+	$(CC) $(FLAGS) -dynamiclib -Wl,-install_name,@rpath/LarpNotch.dylib $(filter %.m,$^) $(LIBS) $(ACTIVITY) -o $@
+	codesign -f -s - $@
+	codesign --verify --strict $@
+
+$(DAEMON): src/Daemon.m Makefile | build
+	$(CC) $(FLAGS) src/Daemon.m -framework Foundation -framework CoreFoundation -o $@
+	codesign -f -s - $@
+	codesign --verify --strict $@
+
+$(APP): app/LarpNotchApp.swift app/Info.plist $(DYLIB) $(DAEMON) Makefile | build
+	rm -rf $(APP)
+	mkdir -p $(APP)/Contents/MacOS $(APP_RES)
+	cp app/Info.plist $(APP)/Contents/Info.plist
+	cp $(DYLIB) $(APP_RES)/LarpNotch.dylib
+	cp $(DAEMON) $(APP_RES)/LarpNotchDaemon
+	xcrun swiftc -O -target arm64-apple-macosx14.0 -parse-as-library -framework AppKit -framework SwiftUI -framework Combine app/LarpNotchApp.swift -o $(APP_BIN)
+	codesign -f -s - $(APP_RES)/LarpNotch.dylib
+	codesign -f -s - $(APP_RES)/LarpNotchDaemon
+	codesign -f -s - --deep $(APP)
+	codesign --verify --deep --strict $(APP)
+
+build/tests: tests/ScreenTests.m $(CORE) src/LarpNotch.h Makefile | build
+	$(CC) $(FLAGS) $(filter %.m,$^) $(LIBS) -o $@
+	codesign -f -s - $@
+
+test: $(DYLIB) build/tests build/width-tests build/width-test.dylib build/layout-tests build/nowplaying-tests build/corner-tests
+	./build/tests
+	./build/tests --force
+	./build/tests --real
+	./build/corner-tests
+	./build/nowplaying-tests
+	LARPNOTCH_CONFIG='{}' ./build/layout-tests 366
+	LARPNOTCH_CONFIG='{"nowPlayingWidth":386,"expandedWidth":440}' ./build/layout-tests 386
+	DYLD_INSERT_LIBRARIES="$(CURDIR)/$(DYLIB)" ./build/width-tests 374
+	echo '{}' > build/width-test.json
+	DYLD_INSERT_LIBRARIES="$(CURDIR)/build/width-test.dylib" ./build/width-tests 550
+	echo '{"expandedWidth":480}' > build/width-test.json
+	DYLD_INSERT_LIBRARIES="$(CURDIR)/build/width-test.dylib" ./build/width-tests 600
+	LARPNOTCH_CONFIG='{"expandedWidth":408}' DYLD_INSERT_LIBRARIES="$(CURDIR)/build/width-test.dylib" ./build/width-tests 510
+
+clean:
+	rm -rf $(DYLIB) $(DAEMON) $(APP) build/tests build/width-tests build/width-test.dylib build/width-test.json build/layout-config.o build/layout-tests build/nowplaying-tests build/corner-tests
+
+build/corner-tests: tests/CornerHookTests.m src/CornerHooks.m src/LarpNotch.h Makefile | build
+	$(CC) $(FLAGS) $(filter %.m,$^) $(LIBS) -o $@
+	codesign -f -s - $@
+
+build/nowplaying-tests: tests/NowPlayingHookTests.m src/NowPlayingHooks.m src/LarpNotch.h Makefile | build
+	$(CC) $(FLAGS) $(filter %.m,$^) $(LIBS) -o $@
+	codesign -f -s - $@
+
+build/width-tests: tests/WidthTests.m src/ActivityMetrics.h Makefile | build
+	$(CC) $(FLAGS) $< $(LIBS) $(ACTIVITY) -o $@
+	codesign -f -s - $@
+
+build/width-test.dylib: tests/WidthEntry.m src/ExpandedWidth.m src/Config.m src/LarpNotch.h src/ActivityMetrics.h Makefile | build
+	$(CC) $(FLAGS) -dynamiclib $(filter %.m,$^) $(LIBS) $(ACTIVITY) -o $@
+	codesign -f -s - $@
+
+build/layout-config.o: src/Config.m src/LarpNotch.h Makefile | build
+	$(CC) $(FLAGS) -c $< -o $@
+
+build/layout-tests: tests/NowPlayingLayout.swift build/layout-config.o src/LarpNotch.h Makefile | build
+	xcrun swiftc -target arm64e-apple-macosx$(shell xcrun --sdk macosx --show-sdk-version) -parse-as-library -import-objc-header src/LarpNotch.h $< build/layout-config.o -o $@
+	codesign -f -s - $@

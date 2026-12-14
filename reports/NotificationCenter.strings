@@ -1,0 +1,15 @@
+Island
+T@"NSString",C,V_accessibilityRoleDescription
+_accessibilityRoleDescription
+accessibilityRoleDescription
+initWithSize:cornerRadius:scaleFactor:fontStyle:safeAreaInsets:layoutInsets:contentMargins:supportsDynamicText:
+setAccessibilityRoleDescription:
+axroledescription
+%{public}s/%{public}s: Failed to add widget to existing island.
+%{public}s/%{public}s: Added widget to existing island.
+%{public}s/%{public}s: Failed to add widget to new island.
+%{public}s/%{public}s: Added widget to new island.
+joinIsland
+createAlignedIsland
+createIsland
+islands

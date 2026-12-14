@@ -1,0 +1,3 @@
+   4 6EEE22A4 scale=1.000000 obstruction={210, 40} expanded=dynamic min=386.000000 max=408.000000
+   4 73E737C0 scale=0.800000 obstruction={262.5, 50} expanded=fixed min=510.000000 max=510.000000
+   4 A54086B6 scale=0.800000 obstruction={262.5, 50} expanded=fixed min=510.000000 max=510.000000

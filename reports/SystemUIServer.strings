@@ -1,0 +1,3 @@
+_consoleDisconnected
+void _consoleDisconnectedNotification(CGSNotificationType, CGSNotificationData, CGSByteCount, CGSNotificationArg, CGSConnectionID)_block_invoke
+_unmountAndEjectCallback DADiskCopyWholeDisk failed: %@

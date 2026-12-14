@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "forceHUDFrame": false,
+  "squareTopCorners": true,
+  "earRadius": 8.0,
+  "paddingX": 0,
+  "paddingY": 0,
+  "expandedWidth": 440.0,
+  "nowPlayingWidth": 366.0
+}

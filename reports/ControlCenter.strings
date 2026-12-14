@@ -1,0 +1,154 @@
+LiveActivityBackgroundView
+ControlCenterDisplayableLiveActivitySource
+LiveActivityError
+ControlCenterDisplayableLiveActivityType
+ControlCenterDisplayableLiveActivity
+LiveActivitiesController
+LiveActivitiesSettings
+RemoteLiveActivitiesEnabled
+LiveActivitiesStatusItemsController
+LiveActivity
+LiveActivityExpandedContentView
+?LiveActivityHostingView
+LiveActivityIdentifier
+LiveActivityLaunchHandler
+LiveActivityMenuExtraView
+LiveActivityProviderMenuExtraView
+LiveActivityDisableAnimationsModifier
+LiveActivityHeightScalingModifier
+LiveActivityModuleIdentifier
+LiveActivityModule
+LiveActivityVisibilityAssertion
+LiveActivityStatusItem
+LiveActivityModuleStackView
+LiveActivityModuleView
+LiveActivityWindow
+LiveActivityState
+LiveActivityInteraction
+LiveActivitySet
+(@LiveActivityOverflowMenuExtraView
+ControlCenterApp/LiveActivityBackgroundView.swift
+AudioVideoLiveActivities
+live-activities
+LiveActivityModule
+DisplayableLiveActivityType(
+Live Activity - 
+DisplayableLiveActivity(
+com.apple.controlcenter.liveActivityController.didPresentLiveActivity
+LiveActivityCollapse
+LiveActivityOverflow
+LiveActivityExpand
+LiveActivityModuleUpdate
+LiveActivityProcessing
+LiveActivityUpdate
+com.apple.controlcenter.liveactivity
+Unable to create ephemeral displayable instance in menu bar for live activity 
+ControlCenterApp.LiveActivityHostingView
+com.apple.ControlCenter.empty.liveActivity
+com.apple.ControlCenter.overflow.liveActivity
+ControlCenterApp/LiveActivityHostingView.swift
+LiveActivityModuleIdentifier(
+LiveActivityModuleIdentifier(Overflow)
+ControlCenterApp.LiveActivityModule
+ControlCenterApp.LiveActivityWindow
+com.apple.ec.controlcenter.liveactivities.interaction
+com.apple.ec.controlcenter.liveactivities.surface
+com.apple.ec.controlcenter.liveactivities.enable
+enabled_live_activities
+Unable to encode liveActivityState
+DebugAVLiveActivityWindow
+liveActivities
+liveActivitiesCompanionPaired
+liveActivitiesSettingEnabled
+liveActivitiesSettingEverEdited
+showedLiveActivity
+liveActivityInteraction
+liveActivityController
+missingLiveActivity
+liveActivityController
+liveActivityModule
+_expandedLiveActivityIdentifier
+requestedAlertLiveActivityIdentifier
+liveActivitySettings
+_liveActivityForwardingEnabled
+companionDeviceSupportsLiveActivities
+settingsAllowsLiveActivities
+liveActivitySource
+currentLiveActivityModule
+liveActivitySet
+_liveActivitySet
+liveActivity
+liveActivitySet
+liveActivityModuleIdentifier
+_liveActivitySet
+_liveActivities
+debugAVLiveActivityWindow
+liveActivityController
+liveActivitySource
+liveActivitiesStatusItemController
+audioVideoLiveActivitiesController
+cutout
+cutoutBlendMode
+cutoutColor
+_TtC16ControlCenterApp26LiveActivityBackgroundView
+_TtC16ControlCenterApp42ControlCenterDisplayableLiveActivitySource
+_TtC16ControlCenterApp40ControlCenterDisplayableLiveActivityType
+_TtC16ControlCenterApp36ControlCenterDisplayableLiveActivity
+_TtC16ControlCenterApp24LiveActivitiesController
+_TtC16ControlCenterApp22LiveActivitiesSettings
+_TtC16ControlCenterApp35LiveActivitiesStatusItemsController
+_TtC16ControlCenterApp12LiveActivity
+_TtC16ControlCenterApp18LiveActivityModule
+_TtCC16ControlCenterApp18LiveActivityModuleP33_4507A90A99DA3C79B83AE7D7AD97F7ED31LiveActivityVisibilityAssertion
+_TtC16ControlCenterApp22LiveActivityStatusItem
+_TtC16ControlCenterApp18LiveActivityWindow
+_TtC16ControlCenterApp15LiveActivitySet
+_liveActivities
+RemoteLiveActivitiesEnabled
+_expandedLiveActivityIdentifier
+liveActivitySet
+setRemoteLiveActivitiesEnabled:
+_liveActivityForwardingEnabled
+_notchFrame
+audioVideoLiveActivitiesController
+companionDeviceSupportsLiveActivities
+currentLiveActivityModule
+liveActivitiesStatusItemController
+liveActivityController
+liveActivityControllerDidPresentLiveActivity:
+liveActivityModule
+liveActivityModuleIdentifier
+liveActivitySettings
+liveActivitySource
+requestedAlertLiveActivityIdentifier
+settingsAllowsLiveActivities
+Completed live activity collapse animation
+Animating live activity collapse
+Completed collapsing live activity
+Collapsing live activity %s animated: %{bool}d
+Unable to find status item for live activity %{public}s to expand
+Animating live activity expansion
+Completed expanding live activity %s without animation
+Completed live activity expansion animation
+Completed expanding live activity %s
+Expanding live activity %s for %s
+Attaching overflowed live activities to %s: %{public}s.
+Create new live activity module for activityID: %{public}s
+Unable to subscribe to live activity module changes: %{public}s
+Updating available live activity modules
+Error subscribing to live activity descriptors: %{public}s
+Received live activity descriptors: %{public}s
+Remove dismissed live activity instance for activityID: %{public}s
+Remove live activity module for activityID: %{public}s
+Add new live activity instance for activityID: %{public}s
+Completed creating live activity instance for %s
+Creating new live activity instance for %s
+Unable to subscribe to on-going live activities: %{public}s
+Dismissing Live Activity due to screen parameter changes
+Created ephemeral displayable instance %{public}s in menu bar for live activity %{public}s
+Adding displayable items for live activities; %{public}s
+Removing ephemeral displayable instance %{public}s from menu bar for live activity %{public}s
+Handling request to show video effects live activity for %{public}s
+Requested application not being shown in LiveActivity
+Handling request to show mic modes live activity for %{public}s
+Initializing AV live activity controller

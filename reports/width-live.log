@@ -1,0 +1,11 @@
+Timestamp               Ty Process[PID:TID]
+2026-12-14 00:10:33.410 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] NotchIsland loaded in MenuBarAgent, pid=86168
+2026-12-14 00:10:33.410 E  MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] Cannot read config (NSCocoaErrorDomain 257), using defaults
+2026-12-14 00:10:33.410 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] Installed 5 NSScreen hooks, forceHUDFrame=0 padding=(0.000, 0.000)
+2026-12-14 00:10:33.410 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] Expanded width ready, target=440.00 pt
+2026-12-14 00:10:33.511 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] _notchFrame original=(751.000, 1074.500, 208.000, 37.500)
+2026-12-14 00:10:33.511 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] _centerHUDDefaultFrame original=(0.000, 0.000, 0.000, 0.000)
+2026-12-14 00:10:33.511 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] _centerHUDMinimalObstructionFrame original=(0.000, 0.000, 0.000, 0.000)
+2026-12-14 00:10:33.511 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] _centerHUDHardwareFrame original=(0.000, 0.000, 0.000, 0.000)
+2026-12-14 00:10:33.511 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] _isSafeAperture original=0 returned=0 (pass-through)
+2026-12-14 00:10:33.673 Df MenuBarAgent[86168:903e1] [com.local.notchisland:MenuBarAgent] Expanded width original=374.00 overridden=550.00 scale=0.800 rendered=299.20 -> 440.00 pt
