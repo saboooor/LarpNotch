@@ -45,13 +45,13 @@ The `_isSafeAperture` hook logs and preserves the native result. Only screens wi
 
 `nowPlayingWidth` defaults to 408 points. It currently controls only the [offscreen SwiftUI test](tests/NowPlayingLayout.swift). The dylib still activates only in MenuBarAgent. Changing this value has no effect on the live media service.
 
-The [test results](reports/now-playing-tests.txt) use an estimated 55-point cover and a 16-point inset with a 208-point notch. Widening the outer frame from 286 to 408 points kept 32 points of overlap in the fixture. Giving the inner stack the same 408-point width left 29 points of clearance. The [log](reports/now-playing-layout.log) is from the test executable. The framework's [fixed inner width](reports/now-playing-width.md) is a separate constraint from the MenuBarAgent scene request.
+The test results use an estimated 55-point cover and a 16-point inset with a 208-point notch. Widening the outer frame from 286 to 408 points kept 32 points of overlap in the fixture. Giving the inner stack the same 408-point width left 29 points of clearance. The log is from the test executable. The framework's fixed inner width is a separate constraint from the MenuBarAgent scene request.
 
 ## Expanded activity width
 
 `expandedWidth` specifies rendered points and defaults to 440. A matching fixed 374-point expanded request at scale 0.8 receives 440 / 0.8 = 550 layout points by default. On this Mac the affected activity reported a 408-point frame and clipped content at 440. The local configuration uses 408 / 0.8 = 510 layout points for that reason. A value of 299.2 restores the original nominal width at this scale. Values must be positive, finite and at most 1024. Requests with no obstruction or a target no wider than the obstruction pass through unchanged.
 
-[ExpandedWidth.m](src/ExpandedWidth.m) interposes the imported Swift SystemApertureMetricsRequest initializer. It replaces the expanded item's width dimension before construction, preserving scale, position, margin, height, the other roles and the separate list item. The [runtime method encodings](reports/metrics-methods.txt) and [width disassembly](reports/expanded-sizing.asm) are from build 26C60. Private framework interfaces may change. Recheck the isolated integration tests after updating the OS.
+[ExpandedWidth.m](src/ExpandedWidth.m) interposes the imported Swift SystemApertureMetricsRequest initializer. It replaces the expanded item's width dimension before construction, preserving scale, position, margin, height, the other roles and the separate list item. The runtime method encodings and width disassembly are from build 26C60. Private framework interfaces may change. Recheck the isolated integration tests after updating the OS.
 
 The width-ready log confirms setup. The first matching request logs the actual dimension read back after the setter. Now Playing on the tested Mac requested a dynamic 208–408 point range, scale 1 and a 210 × 40 point obstruction. A 386-point dynamic minimum still yielded a 286-point scene. For this combination the experiment now requests a fixed expanded width capped at 408 points, reserving up to 99 points per side. Other expanded native activities with identical metrics, including a Clock timer, can also widen. Compact and minimal requests are unchanged. To check the fixed-width change, expand the same mirrored activity that previously wrapped.
 
@@ -65,6 +65,7 @@ Run from the project directory with Xcode selected.
 
 ```sh
 python3 scripts/discover.py
+mkdir -p reports
 python3 scripts/inspect_methods.py > reports/methods.txt
 ```
 
@@ -81,12 +82,12 @@ python3 scripts/discover.py --all-extracted
 
 ## Evidence
 
-- [ControlCenter](reports/ControlCenter.links) contains ControlCenterApp.LiveActivitiesController, LiveActivitiesStatusItemsController, LiveActivityStatusItem, LiveActivityWindow and LiveActivityBackgroundView. The last class implements -layout. It imports WidgetRenderer.InProcessJindoActivityInstanceView and ActivityUIServices.SystemApertureMetricsRequest.
-- [NotificationCenter](reports/NotificationCenter.links) imports SkyLight safe-aperture transaction functions. [SystemUIServer](reports/SystemUIServer.links) links ControlCenter.framework. Neither showed the same presentation classes.
-- [MenuBarAgent](reports/MenuBarAgent.links) imports ActivityKit.ActivityPresentationOptions.ActivityPresentationDestination.systemAperture and calls ActivityUIServices.SystemApertureMetricsRequest.init(obstructionSize:obstructionTopMargin:expandedMetricsRequest:compactLeadingMetricsRequest:compactTrailingMetricsRequest:minimalMetricsRequest:). [Call sites](reports/MenuBarAgent.calls) show the three center HUD frame queries, _isSafeAperture and _notchFrame. Addresses are unslid.
-- [Host metadata](reports/hosts.txt) shows MenuBarCore.CenterHUDPrimaryInertZoneModelComponent, CenterHUDPrimaryCompactZoneModelComponent, CenterHUDPrimaryExpandedZoneModelComponent, MenuBarLiveActivitySizingComponent and LiveActivityController in MenuBarAgent. No direct Objective-C methods appeared for those five classes. DisplayApertureStyle, hardwareApertureStyle, containerRestingFrame, restingFrame and restingCornerRadius appear as strings. Their names alone do not establish selectors.
-- [Runtime method encodings](reports/methods.txt) verify NSScreen and MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC geometry. The XPC class carries rectangles. The producer of the resting rectangle remains unverified.
-- [Framework evidence](reports/frameworks.txt) includes the following exact install names. These identify cache images and may have no standalone file on disk.
+- ControlCenter contains ControlCenterApp.LiveActivitiesController, LiveActivitiesStatusItemsController, LiveActivityStatusItem, LiveActivityWindow and LiveActivityBackgroundView. The last class implements -layout. It imports WidgetRenderer.InProcessJindoActivityInstanceView and ActivityUIServices.SystemApertureMetricsRequest.
+- NotificationCenter imports SkyLight safe-aperture transaction functions. SystemUIServer links ControlCenter.framework. Neither showed the same presentation classes.
+- MenuBarAgent imports ActivityKit.ActivityPresentationOptions.ActivityPresentationDestination.systemAperture and calls ActivityUIServices.SystemApertureMetricsRequest.init(obstructionSize:obstructionTopMargin:expandedMetricsRequest:compactLeadingMetricsRequest:compactTrailingMetricsRequest:minimalMetricsRequest:). Call sites show the three center HUD frame queries, _isSafeAperture and _notchFrame. Addresses are unslid.
+- Host metadata shows MenuBarCore.CenterHUDPrimaryInertZoneModelComponent, CenterHUDPrimaryCompactZoneModelComponent, CenterHUDPrimaryExpandedZoneModelComponent, MenuBarLiveActivitySizingComponent and LiveActivityController in MenuBarAgent. No direct Objective-C methods appeared for those five classes. DisplayApertureStyle, hardwareApertureStyle, containerRestingFrame, restingFrame and restingCornerRadius appear as strings. Their names alone do not establish selectors.
+- Runtime method encodings verify NSScreen and MBCenterHUDPrimaryTakeoverDisplayConfigurationXPC geometry. The XPC class carries rectangles. The producer of the resting rectangle remains unverified.
+- Framework evidence includes the following exact install names. These identify cache images and may have no standalone file on disk.
 
 | Image | Evidence |
 | --- | --- |
@@ -100,4 +101,4 @@ python3 scripts/discover.py --all-extracted
 | `/System/Library/PrivateFrameworks/TelephonyUtilities.framework/Versions/A/TelephonyUtilities` | _TUDeviceHasDynamicIsland |
 | `/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight` | _SLSDisplayIsSafeAperture, _SLSTransactionSetSafeApertureOverride and _SLSTransactionSetSafeApertureSpaceReveal |
 
-The [ControlCenter capability function](reports/center-hud.asm) caches its result. No direct import of that C function was found in MenuBarAgent. No observed selector or C export has been established as the deciding hardware gate. Static evidence does not establish how the UI renders on this display.
+The ControlCenter capability function caches its result. No direct import of that C function was found in MenuBarAgent. No observed selector or C export has been established as the deciding hardware gate. Static evidence does not establish how the UI renders on this display.

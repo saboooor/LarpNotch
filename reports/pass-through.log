@@ -1,9 +1,0 @@
-Timestamp               Ty Process[PID:TID]
-2026-12-14 00:02:41.761 Df MenuBarAgent[82470:8d8fd] [com.local.notchisland:MenuBarAgent] NotchIsland loaded in MenuBarAgent, pid=82470
-2026-12-14 00:02:41.761 Df MenuBarAgent[82470:8d8fd] [com.local.notchisland:MenuBarAgent] No config file, using defaults
-2026-12-14 00:02:41.761 Df MenuBarAgent[82470:8d8fd] [com.local.notchisland:MenuBarAgent] Installed 5 NSScreen hooks, forceHUDFrame=0 padding=(0.000, 0.000)
-2026-12-14 00:02:41.862 Df MenuBarAgent[82470:8d8fd] [com.local.notchisland:MenuBarAgent] _notchFrame original=(751.000, 1074.500, 208.000, 37.500)
-2026-12-14 00:02:41.862 Df MenuBarAgent[82470:8d8fd] [com.local.notchisland:MenuBarAgent] _centerHUDDefaultFrame original=(0.000, 0.000, 0.000, 0.000)
-2026-12-14 00:02:41.862 Df MenuBarAgent[82470:8d8fd] [com.local.notchisland:MenuBarAgent] _centerHUDMinimalObstructionFrame original=(0.000, 0.000, 0.000, 0.000)
-2026-12-14 00:02:41.862 Df MenuBarAgent[82470:8d8fd] [com.local.notchisland:MenuBarAgent] _centerHUDHardwareFrame original=(0.000, 0.000, 0.000, 0.000)
-2026-12-14 00:02:41.862 Df MenuBarAgent[82470:8d8fd] [com.local.notchisland:MenuBarAgent] _isSafeAperture original=0 returned=0 (pass-through)
