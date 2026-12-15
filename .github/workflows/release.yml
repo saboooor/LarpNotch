@@ -1,0 +1,41 @@
+name: Release Build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build LarpNotch.app
+        run: |
+          make BUILD_NUMBER="$GITHUB_RUN_NUMBER"
+          codesign --verify --deep --strict build/LarpNotch.app
+
+      - name: Run unit tests
+        run: |
+          make test-ci
+
+      - name: Package release archive
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent build/LarpNotch.app "$RUNNER_TEMP/LarpNotch.zip"
+          printf '{"build":%s,"commit":"%s"}\n' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" > "$RUNNER_TEMP/update.json"
+
+      - name: Upload Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: |
+            ${{ runner.temp }}/LarpNotch.zip
+            ${{ runner.temp }}/update.json
+          fail_on_unmatched_files: true

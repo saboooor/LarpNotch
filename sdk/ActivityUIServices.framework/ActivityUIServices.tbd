@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos, arm64e-macos ]
+install-name:    '/System/Library/PrivateFrameworks/ActivityUIServices.framework/Versions/A/ActivityUIServices'
+swift-abi-version: 7
+exports:
+  - targets:         [ arm64-macos, arm64e-macos ]
+    symbols:         [ '_$s18ActivityUIServices20SizeDimensionRequestC5fixedyAC12CoreGraphics7CGFloatVFZTj',
+                       '_$s18ActivityUIServices28SystemApertureMetricsRequestC15obstructionSize0G9TopMargin08expandedeF0014compactLeadingeF00l8TrailingeF007minimaleF0ACSo6CGSizeV_12CoreGraphics7CGFloatVAA0a4ItemeF0CA3Ptcfc' ]
+...

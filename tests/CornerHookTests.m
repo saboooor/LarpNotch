@@ -17,7 +17,10 @@ int main(void) {
         }
 
         // Enabled config must install once and no-op on second call.
+        // Use fixed earRadius mode first to exercise explicit earRadius=8/14/0/16 assertions,
+        // then test 1:1 matchCornerRadius dynamic scaling in test #17.
         NIConfig enabled = NI_DEFAULT_CONFIG;
+        enabled.matchCornerRadius = NO;
         if (!NIInstallCornerHooks(enabled, log)) {
             fprintf(stderr, "FAIL: NIInstallCornerHooks returned NO\n");
             return 1;
@@ -823,6 +826,369 @@ int main(void) {
                 return 1;
             }
 
+            // 14. Transparent backgroundColor (alpha==0) hides overlay & restores sibling right ear
+            // even while bounds stay non-zero (MenuBarCore post-merge dismissal pattern).
+            metaSplit.bounds = CGRectMake(0, 0, 1710.0, 1112.0);
+            CGColorRef blackBg = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
+            CGColorRef clearBg = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.0);
+            detachedPill.backgroundColor = blackBg;
+            detachedPill.cornerRadius = 0.0;
+            detachedPill.bounds = CGRectMake(0, 0, 38.1, 37.5);
+            if (detOv.hidden) {
+                fprintf(stderr, "FAIL: opaque detachedPill should show detOv\n");
+                return 1;
+            }
+            // Test 15a: With cr==0 on compact 38.1x37.5 circle, overlay fillDepth must cover full top half (>= 18 pt),
+            // preventing the mushroom/keyhole pinch artifact.
+            CGRect zeroCRBox = CGPathGetBoundingBox(detOv.path);
+            if (CGRectGetMaxY(zeroCRBox) < 32.0 + 18.0) {
+                fprintf(stderr, "FAIL: cr==0 detached circle fillDepth too shallow (maxY=%.2f, expected >= 50.0)\n",
+                        CGRectGetMaxY(zeroCRBox));
+                return 1;
+            }
+            // Test 15b: Re-applying already-docked bounds height must NOT double-shift height (+32 twice).
+            CGFloat dockedDetH = detachedPill.bounds.size.height; // 70.0
+            detachedPill.bounds = CGRectMake(0, 0, 38.1, dockedDetH);
+            if (fabs(detachedPill.bounds.size.height - dockedDetH) > 0.05) {
+                fprintf(stderr, "FAIL: double-shifted detachedPill height (got %.2f expected %.2f)\n",
+                        detachedPill.bounds.size.height, dockedDetH);
+                return 1;
+            }
+            // Now dismiss via transparent backgroundColor while bounds remain non-zero.
+            detachedPill.backgroundColor = clearBg;
+            CGRect mainAfterClear = CGPathGetBoundingBox(mainOv.path);
+            if (!detOv.hidden || fabs(CGRectGetMaxX(mainAfterClear) - (258.7 + 16.0)) > 0.05) {
+                fprintf(stderr, "FAIL: clear backgroundColor did not hide detOv or restore main right ear (detHid=%d mainMaxX=%.2f)\n",
+                        detOv.hidden, CGRectGetMaxX(mainAfterClear));
+                return 1;
+            }
+            detachedPill.backgroundColor = blackBg;
+            if (detOv.hidden) {
+                fprintf(stderr, "FAIL: restoring opaque backgroundColor did not re-show detOv\n");
+                return 1;
+            }
+
+            // 16. floatingBubbles option: keeps secondary bubble floating (undocked, allCorners, overlay hidden)
+            // while keeping the centered main notch pill docked and squared; live-toggleable.
+            NIConfig floatCfg = ear16;
+            floatCfg.floatingBubbles = YES;
+            NIUpdateCornerConfig(floatCfg, log);
+            if (!detOv.hidden || detachedPill.maskedCorners != allCorners ||
+                fabs(detachedPill.position.y - 0.5) > 0.05 ||
+                fabs(detachedPill.bounds.size.height - 37.5) > 0.05) {
+                fprintf(stderr, "FAIL: floatingBubbles=YES did not float detachedPill (hid=%d mc=0x%lx y=%.2f h=%.2f)\n",
+                        detOv.hidden, (unsigned long)detachedPill.maskedCorners,
+                        detachedPill.position.y, detachedPill.bounds.size.height);
+                return 1;
+            }
+            if (mainOv.hidden || mainPill.maskedCorners != expectedFlippedBottom ||
+                fabs(mainPillView.frame.origin.y - (-32.0)) > 0.05) {
+                fprintf(stderr, "FAIL: floatingBubbles=YES broke main centered pill (hid=%d mc=0x%lx y=%.2f)\n",
+                        mainOv.hidden, (unsigned long)mainPill.maskedCorners, mainPillView.frame.origin.y);
+                return 1;
+            }
+            // Newly updated detached bubble while floatingBubbles=YES stays floating.
+            detachedPill.bounds = CGRectMake(0, 0, 38.1, 37.5);
+            detachedPill.cornerRadius = 18.75;
+            if (!detOv.hidden || detachedPill.maskedCorners != allCorners ||
+                fabs(detachedPill.position.y - 0.5) > 0.05) {
+                fprintf(stderr, "FAIL: detachedPill re-docked while floatingBubbles=YES (hid=%d mc=0x%lx y=%.2f)\n",
+                        detOv.hidden, (unsigned long)detachedPill.maskedCorners, detachedPill.position.y);
+                return 1;
+            }
+            // Toggle floatingBubbles back OFF -> detached bubble re-docks cleanly.
+            NIUpdateCornerConfig(ear16, log);
+            if (detOv.hidden || detachedPill.maskedCorners != expectedFlippedBottom ||
+                fabs(detachedPill.position.y - (-32.0)) > 0.05) {
+                fprintf(stderr, "FAIL: floatingBubbles=NO did not re-dock detachedPill (hid=%d mc=0x%lx y=%.2f)\n",
+                        detOv.hidden, (unsigned long)detachedPill.maskedCorners, detachedPill.position.y);
+                return 1;
+            }
+            CGColorRelease(blackBg);
+            CGColorRelease(clearBg);
+
+            // 17. matchCornerRadius (1:1 dynamic ear scaling): ear radius scales 1:1 with pill cornerRadius.
+            NIConfig matchCfg = enabled;
+            matchCfg.matchCornerRadius = YES;
+            matchCfg.earRadius = 0.0; // must still render 1:1 ears when matchCornerRadius=YES
+            NIUpdateCornerConfig(matchCfg, log);
+
+            // Expand metaPillA to w=408, visibleH=156 (docked h=188), cr=44.0 -> 1:1 ears span [-44..452].
+            metaPillA.bounds = CGRectMake(0, 0, 408.0, 156.0);
+            metaPillA.cornerRadius = 44.0;
+            CGRect matchBox = CGPathGetBoundingBox(overlayA.path);
+            if (overlayA.hidden || metaPillA.masksToBounds ||
+                fabs(matchBox.origin.x - (-44.0)) > 0.05 ||
+                fabs(CGRectGetMaxX(matchBox) - 452.0) > 0.05) {
+                fprintf(stderr, "FAIL: matchCornerRadius=YES expanded cr=44 ear mismatch (x=[%.2f..%.2f] hid=%d mask=%d)\n",
+                        matchBox.origin.x, CGRectGetMaxX(matchBox), overlayA.hidden, metaPillA.masksToBounds);
+                return 1;
+            }
+            // Compact active pill w=260, visibleH=37.6, cr=18.8 -> 1:1 ears scale down to [-18.8..278.8].
+            metaPillA.bounds = CGRectMake(0, 0, 260.0, 37.6);
+            metaPillA.cornerRadius = 18.8;
+            matchBox = CGPathGetBoundingBox(overlayA.path);
+            if (overlayA.hidden ||
+                fabs(matchBox.origin.x - (-18.8)) > 0.05 ||
+                fabs(CGRectGetMaxX(matchBox) - 278.8) > 0.05) {
+                fprintf(stderr, "FAIL: matchCornerRadius=YES compact cr=18.8 ear mismatch (x=[%.2f..%.2f] hid=%d)\n",
+                        matchBox.origin.x, CGRectGetMaxX(matchBox), overlayA.hidden);
+                return 1;
+            }
+            // Standalone cornerRadius CABasicAnimation mirrors a path animation on overlayA.
+            CABasicAnimation *crExpandAnim = [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+            crExpandAnim.fromValue = @(18.8);
+            crExpandAnim.toValue = @(44.0);
+            crExpandAnim.duration = 0.25;
+            [metaPillA addAnimation:crExpandAnim forKey:@"crExpand"];
+            if (![overlayA animationForKey:@"crExpand"]) {
+                fprintf(stderr, "FAIL: matchCornerRadius=YES did not mirror cornerRadius animation onto overlayA\n");
+                return 1;
+            }
+            // Idle hardware-notch pill (no active island/activity): suppress software ears when hardware notch exists.
+            NSScreen *mainScr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+            if (mainScr && mainScr.safeAreaInsets.top > 0.5 &&
+                mainScr.auxiliaryTopLeftArea.size.width > 0.0 &&
+                mainScr.auxiliaryTopRightArea.size.width > 0.0) {
+                CGFloat hwNotchLeft = NSMaxX(mainScr.auxiliaryTopLeftArea) - mainScr.frame.origin.x;
+                CGFloat hwNotchRight = NSMinX(mainScr.auxiliaryTopRightArea) - mainScr.frame.origin.x;
+                CGFloat hwNotchW = hwNotchRight - hwNotchLeft;
+                CGFloat hwNotchH = mainScr.safeAreaInsets.top;
+                CGPoint savedPos = metaPillA.position;
+                metaPillA.position = CGPointMake(hwNotchLeft, 0.5);
+                metaPillA.bounds = CGRectMake(0, 0, hwNotchW - 0.6, hwNotchH);
+                metaPillA.cornerRadius = 18.55;
+                CGRect idleBox = CGPathGetBoundingBox(overlayA.path);
+                if (fabs(idleBox.origin.x - 0.0) > 0.05 || fabs(CGRectGetMaxX(idleBox) - (hwNotchW - 0.6)) > 0.05) {
+                    fprintf(stderr, "FAIL: idle hardware-notch pill should have NO software ears (x=[%.2f..%.2f] expected [0..%.2f])\n",
+                            idleBox.origin.x, CGRectGetMaxX(idleBox), hwNotchW - 0.6);
+                    return 1;
+                }
+                metaPillA.position = savedPos;
+                metaPillA.bounds = CGRectMake(0, 0, 260.0, 37.6);
+                metaPillA.cornerRadius = 18.8;
+            }
+            // Toggle matchCornerRadius OFF -> returns to fixed earRadius (8.0 pt).
+            NIUpdateCornerConfig(enabled, log);
+            matchBox = CGPathGetBoundingBox(overlayA.path);
+            if (fabs(matchBox.origin.x - (-8.0)) > 0.05 || fabs(CGRectGetMaxX(matchBox) - 268.0) > 0.05) {
+                fprintf(stderr, "FAIL: matchCornerRadius=NO did not return to fixed 8pt ears (x=[%.2f..%.2f])\n",
+                        matchBox.origin.x, CGRectGetMaxX(matchBox));
+                return 1;
+            }
+        }
+
+        // 18. Dynamic primary <-> secondary bubble swaps with floatingBubbles=YES:
+        // Reproduces expanding/collapsing a secondary activity bubble (e.g. Screen Recording + Mic):
+        // - Primary docked pill sliding to secondary slot via CAPresentationModifier (including with
+        //   decaying additive spring offset) must undock immediately, restore allCorners, hide overlay,
+        //   and restore masksToBounds without waiting for model commit.
+        // - Secondary bubble (born floating with no overlay) expanding to primary via CAPresentationModifier
+        //   must dock both PMs, square top corners, and attach/show LarpNotchTopOverlay.
+        // - Direct setPosition:/setBounds:/NSView.setFrame: (including anchorPoint.x=0.5) primary->secondary
+        //   transitions must cleanly undock & float; niAddPresentationModifier with secondary initialValue
+        //   must never prematurely dock.
+        if (alphaFilter && pmCls) {
+            NIConfig swapCfg = enabled;
+            swapCfg.floatingBubbles = YES;
+            swapCfg.matchCornerRadius = YES;
+            NIUpdateCornerConfig(swapCfg, log);
+
+            CALayer *metaSwap = [[gatedCls alloc] init];
+            metaSwap.name = @"SimpleViewDisplayItem-META-SWAP";
+            metaSwap.bounds = CGRectMake(0, 0, 1710.0, 1112.0);
+            metaSwap.filters = @[alphaFilter];
+            [root addSublayer:metaSwap];
+
+            SEL initSel = NSSelectorFromString(@"initWithKeyPath:initialValue:additive:");
+            SEL addPMSel = NSSelectorFromString(@"addPresentationModifier:");
+            SEL remPMSel = NSSelectorFromString(@"removePresentationModifier:");
+            SEL setValSel = @selector(setValue:);
+            SEL valSel = @selector(value);
+            id (*initPM)(id, SEL, NSString *, id, BOOL) = (id (*)(id, SEL, NSString *, id, BOOL))[pmCls instanceMethodForSelector:initSel];
+            void (*addPM)(id, SEL, id) = (void (*)(id, SEL, id))[CALayer instanceMethodForSelector:addPMSel];
+            void (*remPM)(id, SEL, id) = (void (*)(id, SEL, id))[CALayer instanceMethodForSelector:remPMSel];
+            void (*setPMVal)(id, SEL, id) = (void (*)(id, SEL, id))[pmCls instanceMethodForSelector:setValSel];
+            id (*getPMVal)(id, SEL) = (id (*)(id, SEL))[pmCls instanceMethodForSelector:valSel];
+
+            // 18a. Layer A starts as primary centered pill (mic), docked at y=-32, h=70.0, with PMs attached.
+            CALayer *pillA = [[gatedCls alloc] init];
+            pillA.name = @"SimpleViewDisplayItem-SWAP-A";
+            pillA.anchorPoint = CGPointZero;
+            pillA.cornerCurve = @"id1";
+            pillA.cornerRadius = 18.75;
+            pillA.masksToBounds = YES;
+            pillA.position = CGPointMake(726.0, 0.5);
+            pillA.bounds = CGRectMake(0, 0, 258.0, 37.5);
+            [metaSwap addSublayer:pillA];
+
+            CAShapeLayer *ovA = nil;
+            for (CALayer *sub in pillA.sublayers) {
+                if ([sub.name isEqualToString:@"LarpNotchTopOverlay"]) ovA = (CAShapeLayer *)sub;
+            }
+            if (!ovA || ovA.hidden || pillA.maskedCorners != expectedFlippedBottom ||
+                fabs(pillA.position.y - (-32.0)) > 0.05 || fabs(pillA.bounds.size.height - 70.0) > 0.05) {
+                fprintf(stderr, "FAIL 18a: pillA did not start docked as primary (ov=%p hid=%d mc=0x%lx y=%.2f h=%.2f)\n",
+                        ovA, ovA ? ovA.hidden : -1, (unsigned long)pillA.maskedCorners,
+                        pillA.position.y, pillA.bounds.size.height);
+                return 1;
+            }
+
+            id posPMA = initPM([pmCls alloc], initSel, @"position",
+                               [NSValue valueWithPoint:NSMakePoint(726.0, 0.5)], NO);
+            id boundsPMA = initPM([pmCls alloc], initSel, @"bounds",
+                                  [NSValue valueWithRect:NSMakeRect(0, 0, 258.0, 37.5)], NO);
+            addPM(pillA, addPMSel, posPMA);
+            addPM(pillA, addPMSel, boundsPMA);
+
+            // Attach a decaying additive spring delta (still visually near center) while target PM moves right.
+            id addSpringA = initPM([pmCls alloc], initSel, @"position",
+                                   [NSValue valueWithPoint:NSMakePoint(-320.0, 0.0)], YES);
+            addPM(pillA, addPMSel, addSpringA);
+
+            // Swap pillA from primary -> secondary via PMs (like orange mic moving right at 00:05).
+            setPMVal(posPMA, setValSel, [NSValue valueWithPoint:NSMakePoint(1055.0, 0.5)]);
+            setPMVal(boundsPMA, setValSel, [NSValue valueWithRect:NSMakeRect(0, 0, 38.1, 37.5)]);
+
+            CGPoint posAVal = [getPMVal(posPMA, valSel) pointValue];
+            NSRect bndAVal = [getPMVal(boundsPMA, valSel) rectValue];
+            if (!ovA.hidden || pillA.maskedCorners != allCorners || !pillA.masksToBounds ||
+                fabs(pillA.position.y - 0.5) > 0.05 || fabs(pillA.bounds.size.height - 37.5) > 0.05 ||
+                fabs(posAVal.y - 0.5) > 0.05 || fabs(bndAVal.size.height - 37.5) > 0.05) {
+                fprintf(stderr, "FAIL 18a: pillA stayed docked after primary->secondary PM swap (hid=%d mc=0x%lx mask=%d modelY=%.2f modelH=%.2f pmY=%.2f pmH=%.2f)\n",
+                        ovA.hidden, (unsigned long)pillA.maskedCorners, pillA.masksToBounds,
+                        pillA.position.y, pillA.bounds.size.height, posAVal.y, bndAVal.size.height);
+                return 1;
+            }
+            remPM(pillA, remPMSel, addSpringA);
+
+            // 18b. Layer B is born as a floating secondary bubble (no overlay attached yet), then expands to primary via PMs.
+            CALayer *pillB = [[gatedCls alloc] init];
+            pillB.name = @"SimpleViewDisplayItem-SWAP-B";
+            pillB.anchorPoint = CGPointZero;
+            pillB.cornerCurve = @"id1";
+            pillB.cornerRadius = 18.75;
+            pillB.masksToBounds = YES;
+            pillB.position = CGPointMake(995.0, 0.5);
+            pillB.bounds = CGRectMake(0, 0, 38.1, 37.5);
+            [metaSwap addSublayer:pillB];
+
+            if (pillB.maskedCorners != allCorners || fabs(pillB.position.y - 0.5) > 0.05 ||
+                fabs(pillB.bounds.size.height - 37.5) > 0.05) {
+                fprintf(stderr, "FAIL 18b: pillB did not start floating (mc=0x%lx y=%.2f h=%.2f)\n",
+                        (unsigned long)pillB.maskedCorners, pillB.position.y, pillB.bounds.size.height);
+                return 1;
+            }
+            id posPMB = initPM([pmCls alloc], initSel, @"position",
+                               [NSValue valueWithPoint:NSMakePoint(995.0, 0.5)], NO);
+            id boundsPMB = initPM([pmCls alloc], initSel, @"bounds",
+                                  [NSValue valueWithRect:NSMakeRect(0, 0, 38.1, 37.5)], NO);
+            addPM(pillB, addPMSel, posPMB);
+            addPM(pillB, addPMSel, boundsPMB);
+            if (fabs([getPMVal(posPMB, valSel) pointValue].y - 0.5) > 0.05 ||
+                fabs([getPMVal(boundsPMB, valSel) rectValue].size.height - 37.5) > 0.05) {
+                fprintf(stderr, "FAIL 18b: addPresentationModifier prematurely docked secondary pillB\n");
+                return 1;
+            }
+
+            // Expand pillB from secondary -> primary (posPM updates first, then boundsPM).
+            setPMVal(posPMB, setValSel, [NSValue valueWithPoint:NSMakePoint(665.0, 0.5)]);
+            setPMVal(boundsPMB, setValSel, [NSValue valueWithRect:NSMakeRect(0, 0, 380.0, 96.0)]);
+            CAShapeLayer *ovB = nil;
+            for (CALayer *sub in pillB.sublayers) {
+                if ([sub.name isEqualToString:@"LarpNotchTopOverlay"]) ovB = (CAShapeLayer *)sub;
+            }
+            CGPoint posBVal = [getPMVal(posPMB, valSel) pointValue];
+            NSRect bndBVal = [getPMVal(boundsPMB, valSel) rectValue];
+            if (!ovB || ovB.hidden || pillB.maskedCorners != expectedFlippedBottom ||
+                fabs(posBVal.y - (-32.0)) > 0.05 || fabs(bndBVal.size.height - 128.5) > 0.05) {
+                fprintf(stderr, "FAIL 18b: pillB did not promote to docked primary (ov=%p hid=%d mc=0x%lx pmY=%.2f pmH=%.2f)\n",
+                        ovB, ovB ? ovB.hidden : -1, (unsigned long)pillB.maskedCorners, posBVal.y, bndBVal.size.height);
+                return 1;
+            }
+
+            // Collapse pillB back from primary -> secondary (boundsPM updates first, then posPM).
+            setPMVal(boundsPMB, setValSel, [NSValue valueWithRect:NSMakeRect(0, 0, 38.1, 37.5)]);
+            setPMVal(posPMB, setValSel, [NSValue valueWithPoint:NSMakePoint(995.0, 0.5)]);
+            posBVal = [getPMVal(posPMB, valSel) pointValue];
+            bndBVal = [getPMVal(boundsPMB, valSel) rectValue];
+            if (!ovB.hidden || pillB.maskedCorners != allCorners || !pillB.masksToBounds ||
+                fabs(pillB.position.y - 0.5) > 0.05 || fabs(pillB.bounds.size.height - 37.5) > 0.05 ||
+                fabs(posBVal.y - 0.5) > 0.05 || fabs(bndBVal.size.height - 37.5) > 0.05) {
+                fprintf(stderr, "FAIL 18b: pillB did not float on collapse back to secondary (hid=%d mc=0x%lx mask=%d modelY=%.2f modelH=%.2f pmY=%.2f pmH=%.2f)\n",
+                        ovB.hidden, (unsigned long)pillB.maskedCorners, pillB.masksToBounds,
+                        pillB.position.y, pillB.bounds.size.height, posBVal.y, bndBVal.size.height);
+                return 1;
+            }
+
+            // 18c. Fresh layer born at (0,0) receiving addPresentationModifier with initial secondary position must never dock.
+            CALayer *pillC2 = [[gatedCls alloc] init];
+            pillC2.name = @"SimpleViewDisplayItem-SWAP-C2";
+            pillC2.anchorPoint = CGPointZero;
+            pillC2.cornerCurve = @"id1";
+            pillC2.position = CGPointZero;
+            pillC2.bounds = CGRectZero;
+            [metaSwap addSublayer:pillC2];
+            id posPMC2 = initPM([pmCls alloc], initSel, @"position",
+                                [NSValue valueWithPoint:NSMakePoint(1010.0, 0.5)], NO);
+            addPM(pillC2, addPMSel, posPMC2);
+            if (fabs([getPMVal(posPMC2, valSel) pointValue].y - 0.5) > 0.05 ||
+                pillC2.maskedCorners != allCorners) {
+                fprintf(stderr, "FAIL 18c: fresh layer with secondary initial PM docked unexpectedly (y=%.2f mc=0x%lx)\n",
+                        [getPMVal(posPMC2, valSel) pointValue].y, (unsigned long)pillC2.maskedCorners);
+                return 1;
+            }
+
+            // 18d. Direct setPosition: / setBounds: / NSView.setFrame: (anchorPoint.x=0.5) primary->secondary undocking.
+            remPM(pillA, remPMSel, posPMA);
+            remPM(pillA, remPMSel, boundsPMA);
+            pillA.position = CGPointMake(726.0, 0.5);
+            pillA.bounds = CGRectMake(0, 0, 258.0, 37.5);
+            if (ovA.hidden || fabs(pillA.position.y - (-32.0)) > 0.05) {
+                fprintf(stderr, "FAIL 18d: pillA did not re-dock via direct setters\n");
+                return 1;
+            }
+            pillA.position = CGPointMake(1055.0, -32.0); // simulates moving x while y still held docked -32
+            if (!ovA.hidden || pillA.maskedCorners != allCorners ||
+                fabs(pillA.position.y - 0.5) > 0.05 || fabs(pillA.bounds.size.height - 37.5) > 0.05) {
+                fprintf(stderr, "FAIL 18d: direct setPosition primary->secondary did not undock (hid=%d mc=0x%lx y=%.2f h=%.2f)\n",
+                        ovA.hidden, (unsigned long)pillA.maskedCorners, pillA.position.y, pillA.bounds.size.height);
+                return 1;
+            }
+
+            // Test shouldFloatSecondaryView with anchorPoint.x = 0.5 (frame.origin.x near midX-10 -> center=midX+9 -> left=845 still secondary).
+            NSView *anchorContainer = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 1710.0, 1112.0)];
+            anchorContainer.wantsLayer = YES;
+            anchorContainer.layer.bounds = CGRectMake(0, 0, 1710.0, 1112.0);
+            Class flippedSwapCls = NSClassFromString(@"TestFlippedPillView");
+            NSView *anchorView = [[flippedSwapCls alloc] initWithFrame:NSMakeRect(726.0, 0.5, 258.0, 37.5)];
+            CALayer *anchorLayer = [[gatedCls alloc] init];
+            anchorLayer.name = @"SimpleViewDisplayItem-SWAP-ANCHOR";
+            anchorLayer.anchorPoint = CGPointMake(0.5, 0.0);
+            anchorLayer.cornerCurve = @"id1";
+            anchorLayer.bounds = CGRectMake(0, 0, 258.0, 37.5);
+            anchorLayer.position = CGPointMake(855.0, 0.5);
+            anchorView.layer = anchorLayer;
+            anchorView.wantsLayer = YES;
+            [anchorContainer addSubview:anchorView];
+            anchorView.frame = NSMakeRect(726.0, 0.5, 258.0, 37.5);
+            if (fabs(anchorView.frame.origin.y - (-1.0)) > 0.05) {
+                fprintf(stderr, "FAIL 18d: anchorView did not dock as primary (y=%.2f)\n", anchorView.frame.origin.y);
+                return 1;
+            }
+            // Move anchorView to secondary bubble at frame.origin.x = 850 (left=850 >= midX-8=847, width=38 -> center=869).
+            // Old buggy code passed frame.origin.x=850 as posX, subtracting 0.5*38 -> bogus left=831 < 847!
+            anchorView.frame = NSMakeRect(850.0, 0.5, 38.0, 37.5);
+            if (fabs(anchorView.frame.origin.y - 0.5) > 0.05 || anchorLayer.maskedCorners != allCorners) {
+                fprintf(stderr, "FAIL 18d: anchorPoint.x=0.5 secondary NSView stayed docked (y=%.2f mc=0x%lx)\n",
+                        anchorView.frame.origin.y, (unsigned long)anchorLayer.maskedCorners);
+                return 1;
+            }
+
+            remPM(pillB, remPMSel, posPMB);
+            remPM(pillB, remPMSel, boundsPMB);
+            remPM(pillC2, remPMSel, posPMC2);
+            [metaSwap removeFromSuperlayer];
             NIUpdateCornerConfig(enabled, log);
         }
 

@@ -27,14 +27,14 @@ static CGFloat readWidth(NSDictionary *json, NSString *key, CGFloat fallback, os
     return fallback;
 }
 
-static CGFloat readEarRadius(NSDictionary *json, CGFloat fallback, os_log_t log) {
-    id value = json[@"earRadius"];
+static CGFloat readRadius(NSDictionary *json, NSString *key, CGFloat fallback, os_log_t log) {
+    id value = json[key];
     if (!value) return fallback;
     if ([value isKindOfClass:NSNumber.class] && !isBoolean(value)) {
         double radius = [value doubleValue];
         if (isfinite(radius) && radius >= 0.0 && radius <= 64.0) return radius;
     }
-    os_log_error(log, "Invalid earRadius, using %.1f pt", fallback);
+    os_log_error(log, "Invalid %{public}@, using %.1f pt", key, fallback);
     return fallback;
 }
 
@@ -45,6 +45,11 @@ static NIConfig parseConfig(NSData *data, os_log_t log) {
         (json[@"enabled"] && !isBoolean(json[@"enabled"])) ||
         (json[@"forceHUDFrame"] && !isBoolean(json[@"forceHUDFrame"])) ||
         (json[@"squareTopCorners"] && !isBoolean(json[@"squareTopCorners"])) ||
+        (json[@"floatingBubbles"] && !isBoolean(json[@"floatingBubbles"])) ||
+        (json[@"matchCornerRadius"] && !isBoolean(json[@"matchCornerRadius"])) ||
+        (json[@"bottomCornersEnabled"] && !isBoolean(json[@"bottomCornersEnabled"])) ||
+        (json[@"bottomCornersNative"] && !isBoolean(json[@"bottomCornersNative"])) ||
+        (json[@"roundBottomScreenCorners"] && !isBoolean(json[@"roundBottomScreenCorners"])) ||
         !validPadding(json[@"paddingX"]) || !validPadding(json[@"paddingY"])) {
         os_log_error(log, "Invalid config, using defaults");
         return defaults;
@@ -55,14 +60,26 @@ static NIConfig parseConfig(NSData *data, os_log_t log) {
     config.forceHUDFrame = [json[@"forceHUDFrame"] boolValue];
     if (json[@"squareTopCorners"])
         config.squareTopCorners = [json[@"squareTopCorners"] boolValue];
-    config.earRadius = readEarRadius(json, defaults.earRadius, log);
+    if (json[@"floatingBubbles"])
+        config.floatingBubbles = [json[@"floatingBubbles"] boolValue];
+    if (json[@"matchCornerRadius"])
+        config.matchCornerRadius = [json[@"matchCornerRadius"] boolValue];
+    if (json[@"bottomCornersEnabled"])
+        config.bottomCornersEnabled = [json[@"bottomCornersEnabled"] boolValue];
+    else if (json[@"roundBottomScreenCorners"])
+        config.bottomCornersEnabled = [json[@"roundBottomScreenCorners"] boolValue];
+    if (json[@"bottomCornersNative"])
+        config.bottomCornersNative = [json[@"bottomCornersNative"] boolValue];
+    config.bottomCornerRadius = readRadius(json, @"bottomCornerRadius", defaults.bottomCornerRadius, log);
+    config.earRadius = readRadius(json, @"earRadius", defaults.earRadius, log);
     config.paddingX = [json[@"paddingX"] doubleValue];
     config.paddingY = [json[@"paddingY"] doubleValue];
     config.expandedWidth = readWidth(json, @"expandedWidth", defaults.expandedWidth, log);
     config.nowPlayingWidth = readWidth(json, @"nowPlayingWidth", defaults.nowPlayingWidth, log);
-    os_log(log, "Read config, enabled=%d expandedWidth=%.1f pt nowPlayingWidth=%.1f pt squareTopCorners=%d earRadius=%.1f pt padding=(%.1f, %.1f) forceHUD=%d",
-           config.enabled, config.expandedWidth, config.nowPlayingWidth, config.squareTopCorners, config.earRadius,
-           config.paddingX, config.paddingY, config.forceHUDFrame);
+    os_log(log, "Read config, enabled=%d expandedWidth=%.1f pt nowPlayingWidth=%.1f pt squareTopCorners=%d floatingBubbles=%d matchCornerRadius=%d bottomCorners=(enabled=%d native=%d radius=%.1f) earRadius=%.1f pt padding=(%.1f, %.1f) forceHUD=%d",
+           config.enabled, config.expandedWidth, config.nowPlayingWidth, config.squareTopCorners, config.floatingBubbles, config.matchCornerRadius,
+           config.bottomCornersEnabled, config.bottomCornersNative, config.bottomCornerRadius,
+           config.earRadius, config.paddingX, config.paddingY, config.forceHUDFrame);
     return config;
 }
 
@@ -101,9 +118,9 @@ NIConfig NIReloadConfig(os_log_t log) {
             return parseConfig(data, log);
     }
 
-    // Sandboxed hosts like MenuBarAgent cannot read ~/.config directly; fall back to
-    // the sandbox-readable /tmp/larpnotch.json mirror (kept live by Settings/Daemon)
-    // and the persistent /Library/Application Support/LarpNotch/config.json copy.
+    // Sandboxed hosts like MenuBarAgent and role users like _windowserver cannot read
+    // ~/.config directly; fall back to the world-readable /tmp/larpnotch.json mirror
+    // (kept live by Settings/Daemon) and the persistent /Library/Application Support copy.
     NSData *mirrorData = [NSData dataWithContentsOfFile:kSandboxConfigMirrorPath options:0 error:nil];
     if (mirrorData)
         return parseConfig(mirrorData, log);

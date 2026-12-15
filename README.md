@@ -4,6 +4,12 @@ Self-contained macOS app (`LarpNotch.app`) that brings Dynamic Island-style notc
 
 Also check out [LarpDot](https://larpdot.luminescent.dev) — a customizable Dynamic Island overlay for Android with music playback, live activities, and shareable presets.
 
+## Settings
+
+Click the notch icon in the menu bar to open LarpNotch. The main panel has quick toggles and width sliders. Drag a slider or use the arrow keys for precise changes. **Layout** contains padding, corner radii, and cursor settings. **Service** shows setup and status.
+
+Click outside the panel to close it. Settings save automatically. Use **•••** to reset preferences or quit the settings app.
+
 ## Build & Run
 
 ```sh
@@ -16,10 +22,16 @@ open build/LarpNotch.app
 
 To install `LarpNotch.app` into `/Applications` and set up persistence from the app:
 1. Copy `build/LarpNotch.app` to `/Applications/LarpNotch.app` (or run `make install`).
-2. Open **LarpNotch** and click **Set Up…** under **Setup & Persistence** (no terminal scripts required).
+2. Open **LarpNotch** and click **Set Up…** under **Service** (no terminal scripts required).
 3. Use the **Enable LarpNotch** toggle to turn LarpNotch on or off persistently across restarts and reboots.
 
 Preferences are stored in `~/.config/larpnotch.json` (see `larpnotch.example.json`).
+
+## Floating bubble rendering
+
+With **Float Bubbles** and **Dock to Bezel** enabled, LarpNotch disables the shared blur that joins the two HUD backgrounds. This removes the liquid connection during separation. The original blur returns when floating mode is off or the second pill leaves the group.
+
+Run `make test-bubble-render` on a Mac with Metal to compare two offscreen Core Animation scenes. The test uses separate pill and bubble layers with an 8-point gap and holds the primary corner at its full radius to reproduce the transition. It checks that the control joins, the floating version stays separated, both shapes remain visible during motion, and replacement filters are restored. It does not capture the screen or restart any services.
 
 ## Logs
 

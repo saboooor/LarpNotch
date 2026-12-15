@@ -17,9 +17,13 @@ private func liNotifySetState(_ token: Int32, _ state: UInt64) -> UInt32
 private func liNotifyPost(_ name: UnsafePointer<CChar>) -> UInt32
 
 private let kReloadNotificationName = "com.local.larpnotch.reload" as CFString
+private let kNotchIslandReloadNotificationName = "com.local.notchisland.reload" as CFString
 private let kRestartNotificationName = "com.local.larpnotch.restart" as CFString
 private let kStatusNotificationName = "com.local.larpnotch.menubaragent.pid"
+private let kSiriStatusNotificationName = "com.local.larpnotch.siriai.pid"
 private let kDaemonNotificationName = "com.local.larpnotch.daemon.pid"
+private let kWindowServerStatusNotificationName = "com.local.notchisland.windowserver.pid"
+private let kWindowServerAttachCommand = "sudo cp /tmp/NotchIsland.dylib /Library/GPUBundles/NotchIsland.dylib && sudo chmod 755 /Library/GPUBundles/NotchIsland.dylib && sudo lldb -p $(pgrep -x WindowServer) -b -o 'expr (void*)dlopen(\"/Library/GPUBundles/NotchIsland.dylib\", 2)' -o 'detach'"
 
 private let kLegacyDaemonLabels = [
     "com.local.larpisland.daemon",
@@ -53,6 +57,11 @@ struct LarpNotchConfig: Codable, Equatable {
     var enabled: Bool = true
     var forceHUDFrame: Bool = false
     var squareTopCorners: Bool = true
+    var floatingBubbles: Bool = false
+    var matchCornerRadius: Bool = true
+    var bottomCornersEnabled: Bool = false
+    var bottomCornersNative: Bool = false
+    var bottomCornerRadius: Double = 0.0
     var earRadius: Double = 8.0
     var paddingX: Double = 0.0
     var paddingY: Double = 0.0
@@ -65,6 +74,11 @@ struct LarpNotchConfig: Codable, Equatable {
         case enabled
         case forceHUDFrame
         case squareTopCorners
+        case floatingBubbles
+        case matchCornerRadius
+        case bottomCornersEnabled
+        case bottomCornersNative
+        case bottomCornerRadius
         case earRadius
         case paddingX
         case paddingY
@@ -72,15 +86,31 @@ struct LarpNotchConfig: Codable, Equatable {
         case nowPlayingWidth
     }
 
+    private enum LegacyCodingKeys: String, CodingKey {
+        case roundBottomScreenCorners
+    }
+
     init() {}
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         let d = LarpNotchConfig.defaults
         enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? d.enabled
         forceHUDFrame = (try? c.decodeIfPresent(Bool.self, forKey: .forceHUDFrame)) ?? d.forceHUDFrame
         squareTopCorners = (try? c.decodeIfPresent(Bool.self, forKey: .squareTopCorners)) ?? d.squareTopCorners
-        earRadius = Self.clamp((try? c.decodeIfPresent(Double.self, forKey: .earRadius)) ?? d.earRadius, 0, 16)
+        floatingBubbles = (try? c.decodeIfPresent(Bool.self, forKey: .floatingBubbles)) ?? d.floatingBubbles
+        matchCornerRadius = (try? c.decodeIfPresent(Bool.self, forKey: .matchCornerRadius)) ?? d.matchCornerRadius
+        if let explicit = try? c.decodeIfPresent(Bool.self, forKey: .bottomCornersEnabled) {
+            bottomCornersEnabled = explicit
+        } else if let legacyVal = try? legacy.decodeIfPresent(Bool.self, forKey: .roundBottomScreenCorners) {
+            bottomCornersEnabled = legacyVal
+        } else {
+            bottomCornersEnabled = d.bottomCornersEnabled
+        }
+        bottomCornersNative = (try? c.decodeIfPresent(Bool.self, forKey: .bottomCornersNative)) ?? d.bottomCornersNative
+        bottomCornerRadius = Self.clamp((try? c.decodeIfPresent(Double.self, forKey: .bottomCornerRadius)) ?? d.bottomCornerRadius, 0, 64)
+        earRadius = Self.clamp((try? c.decodeIfPresent(Double.self, forKey: .earRadius)) ?? d.earRadius, 0, 48)
         paddingX = Self.clamp((try? c.decodeIfPresent(Double.self, forKey: .paddingX)) ?? d.paddingX, -20, 20)
         paddingY = Self.clamp((try? c.decodeIfPresent(Double.self, forKey: .paddingY)) ?? d.paddingY, -20, 20)
         expandedWidth = Self.clamp((try? c.decodeIfPresent(Double.self, forKey: .expandedWidth)) ?? d.expandedWidth, 300, 550)
@@ -106,6 +136,16 @@ enum InjectionStatus: Equatable {
     case active(pid: pid_t)
     case notLoaded(menuBarPID: pid_t?)
     case menuBarNotRunning
+}
+
+enum WindowServerHookStatus: Equatable {
+    case loaded(pid: pid_t)
+    case notLoaded(windowServerPID: pid_t?)
+
+    var isLoaded: Bool {
+        if case .loaded = self { return true }
+        return false
+    }
 }
 
 enum ServiceState: Equatable {
@@ -366,8 +406,9 @@ private enum PrivilegedSetup {
         }
         try atomicWriteData(plistData, to: kDaemonPlistPath, mode: 0o644, uid: 0, gid: 0)
 
-        // Reset MenuBarAgent loaded-PID state so the newly started daemon performs one clean injection.
+        // Reset loaded-PID state so the newly started daemon performs one clean injection.
         resetNotifyState(kStatusNotificationName)
+        resetNotifyState(kSiriStatusNotificationName)
 
         _ = runTool("/bin/launchctl", ["enable", "system/\(kDaemonLabel)"])
         let (rc, output) = runTool("/bin/launchctl", ["bootstrap", "system", kDaemonPlistPath])
@@ -391,12 +432,14 @@ private enum PrivilegedSetup {
 
         resetNotifyState(kDaemonNotificationName)
         resetNotifyState(kStatusNotificationName)
+        resetNotifyState(kSiriStatusNotificationName)
         for key in kLegacyNotifyKeys {
             resetNotifyState(key)
         }
 
         if let user {
             _ = runTool("/bin/launchctl", ["kickstart", "-kp", "gui/\(user.uid)/com.apple.MenuBarAgent"])
+            _ = runTool("/bin/launchctl", ["kickstart", "-kp", "gui/\(user.uid)/com.apple.campo"])
         }
     }
 
@@ -478,12 +521,21 @@ private enum PrivilegedSetup {
 final class SettingsStore: ObservableObject {
     @Published var config: LarpNotchConfig
     @Published var status: InjectionStatus = .menuBarNotRunning
+    @Published var windowServerHookStatus: WindowServerHookStatus = .notLoaded(windowServerPID: nil)
+    @Published var detectedTopCornerRadius: Double = 0.0
     @Published var serviceState: ServiceState = .notInstalled
     @Published var sipState: SIPState = .unknown
     @Published var statusMessage: String?
+    @Published private(set) var saveError: String?
     @Published var setupError: String?
     @Published var isRestarting: Bool = false
     @Published var isRunningSetup: Bool = false
+    @Published var spotlightSiriInNotch: Bool = false {
+        didSet {
+            guard oldValue != spotlightSiriInNotch else { return }
+            handleSpotlightSiriInNotchChanged(spotlightSiriInNotch)
+        }
+    }
 
     let configURL: URL
     private var saveWorkItem: DispatchWorkItem?
@@ -492,6 +544,8 @@ final class SettingsStore: ObservableObject {
     private var hasNotifyToken: Bool = false
     private var daemonToken: Int32 = 0
     private var hasDaemonToken: Bool = false
+    private var wsNotifyToken: Int32 = 0
+    private var hasWSNotifyToken: Bool = false
     private var suppressAutoSave: Bool = false
 
     var isDaemonRunning: Bool {
@@ -502,6 +556,9 @@ final class SettingsStore: ObservableObject {
         let home = FileManager.default.homeDirectoryForCurrentUser
         self.configURL = home.appendingPathComponent(".config/larpnotch.json")
         self.config = Self.loadFromDisk(url: self.configURL)
+        self.suppressAutoSave = true
+        self.spotlightSiriInNotch = Self.readSpotlightSiriInNotch()
+        self.suppressAutoSave = false
 
         var tok: Int32 = 0
         if liNotifyRegisterCheck(kStatusNotificationName, &tok) == 0 {
@@ -513,6 +570,12 @@ final class SettingsStore: ObservableObject {
         if liNotifyRegisterCheck(kDaemonNotificationName, &dtok) == 0 {
             self.daemonToken = dtok
             self.hasDaemonToken = true
+        }
+
+        var wstok: Int32 = 0
+        if liNotifyRegisterCheck(kWindowServerStatusNotificationName, &wstok) == 0 {
+            self.wsNotifyToken = wstok
+            self.hasWSNotifyToken = true
         }
 
         syncSandboxMirror(config: self.config)
@@ -535,6 +598,12 @@ final class SettingsStore: ObservableObject {
             center,
             observer,
             CFNotificationName(kDaemonNotificationName as CFString),
+            nil
+        )
+        CFNotificationCenterRemoveObserver(
+            center,
+            observer,
+            CFNotificationName(kWindowServerStatusNotificationName as CFString),
             nil
         )
     }
@@ -572,17 +641,55 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    private static func readSpotlightSiriInNotch() -> Bool {
+        if let val = CFPreferencesCopyAppValue("SupportsIslandMitosis" as CFString, "com.apple.campo" as CFString) as? Bool {
+            return val
+        }
+        return false
+    }
+
+    func handleSpotlightSiriInNotchChanged(_ enabled: Bool) {
+        guard !suppressAutoSave else { return }
+        statusMessage = enabled ? "Enabling Spotlight & Siri in notch…" : "Disabling Spotlight & Siri in notch…"
+        let uid = getuid()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let writeProc = Process()
+            writeProc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+            writeProc.arguments = ["write", "com.apple.campo", "SupportsIslandMitosis", "-bool", enabled ? "YES" : "NO"]
+            writeProc.standardOutput = Pipe()
+            writeProc.standardError = Pipe()
+            try? writeProc.run()
+            writeProc.waitUntilExit()
+
+            let restartProc = Process()
+            restartProc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            restartProc.arguments = ["kickstart", "-kp", "gui/\(uid)/com.apple.campo"]
+            restartProc.standardOutput = Pipe()
+            restartProc.standardError = Pipe()
+            try? restartProc.run()
+            restartProc.waitUntilExit()
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.statusMessage = enabled ? "Spotlight & Siri in notch enabled" : "Spotlight & Siri in notch disabled"
+            }
+        }
+    }
+
     func scheduleSave() {
         guard !suppressAutoSave else { return }
         saveWorkItem?.cancel()
-        let snapshot = config
         let item = DispatchWorkItem { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.persistAndNotify(snapshot)
-            }
+            self?.flushPendingSave()
         }
         saveWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
+
+    func flushPendingSave() {
+        guard let item = saveWorkItem, !item.isCancelled else { return }
+        saveWorkItem = nil
+        persistAndNotify(config)
     }
 
     func resetToDefaults() {
@@ -717,6 +824,20 @@ final class SettingsStore: ObservableObject {
             serviceState = .stopped
         }
 
+        detectedTopCornerRadius = Self.queryBuiltInTopCornerRadius()
+
+        let wsPID = Self.currentProcessPID(named: "WindowServer")
+        if let wsPID, wsPID > 0, hasWSNotifyToken {
+            var wsStatePID: UInt64 = 0
+            if liNotifyGetState(wsNotifyToken, &wsStatePID) == 0 && wsStatePID == UInt64(wsPID) {
+                windowServerHookStatus = .loaded(pid: wsPID)
+            } else {
+                windowServerHookStatus = .notLoaded(windowServerPID: wsPID)
+            }
+        } else {
+            windowServerHookStatus = .notLoaded(windowServerPID: wsPID)
+        }
+
         let runningPID = Self.currentMenuBarAgentPID()
         guard let pid = runningPID, pid > 0 else {
             status = .menuBarNotRunning
@@ -730,6 +851,13 @@ final class SettingsStore: ObservableObject {
             }
         }
         status = .notLoaded(menuBarPID: pid)
+    }
+
+    func copyWindowServerAttachCommand() {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(kWindowServerAttachCommand, forType: .string)
+        statusMessage = "Copied WindowServer attach command"
     }
 
     private func checkSIPStatus() {
@@ -768,7 +896,7 @@ final class SettingsStore: ObservableObject {
 
     private func persistAndNotify(_ cfg: LarpNotchConfig, customMessage: String? = nil) {
         guard let finalData = cfg.encodedJSONData() else {
-            statusMessage = "Failed to encode config"
+            saveError = "Couldn’t encode settings."
             return
         }
         do {
@@ -776,16 +904,25 @@ final class SettingsStore: ObservableObject {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try finalData.write(to: configURL, options: .atomic)
             writeSandboxMirror(data: finalData)
+            let darwinCenter = CFNotificationCenterGetDarwinNotifyCenter()
             CFNotificationCenterPostNotification(
-                CFNotificationCenterGetDarwinNotifyCenter(),
+                darwinCenter,
                 CFNotificationName(kReloadNotificationName),
                 nil,
                 nil,
                 true
             )
+            CFNotificationCenterPostNotification(
+                darwinCenter,
+                CFNotificationName(kNotchIslandReloadNotificationName),
+                nil,
+                nil,
+                true
+            )
+            saveError = nil
             statusMessage = customMessage ?? "Saved & applied live"
         } catch {
-            statusMessage = "Save error: \(error.localizedDescription)"
+            saveError = "Save error: \(error.localizedDescription)"
         }
     }
 
@@ -801,14 +938,10 @@ final class SettingsStore: ObservableObject {
         try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: kSandboxMirrorPath)
     }
 
-    private static func currentMenuBarAgentPID() -> pid_t? {
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent").first,
-           !app.isTerminated {
-            return app.processIdentifier
-        }
+    private static func currentProcessPID(named processName: String) -> pid_t? {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        proc.arguments = ["-x", "MenuBarAgent"]
+        proc.arguments = ["-x", processName]
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
@@ -821,6 +954,43 @@ final class SettingsStore: ObservableObject {
             }
         }
         return nil
+    }
+
+    private static func currentMenuBarAgentPID() -> pid_t? {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent").first,
+           !app.isTerminated {
+            return app.processIdentifier
+        }
+        return currentProcessPID(named: "MenuBarAgent")
+    }
+
+    private static func queryBuiltInTopCornerRadius() -> Double {
+        typealias SLSDisplayGetCornerRadiiFn = @convention(c) (
+            CGDirectDisplayID,
+            UnsafeMutablePointer<Double>?,
+            UnsafeMutablePointer<Double>?,
+            UnsafeMutablePointer<Double>?,
+            UnsafeMutablePointer<Double>?
+        ) -> CGError
+
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let sym = dlsym(handle, "SLSDisplayGetCornerRadii") else {
+            return 0.0
+        }
+        let fn = unsafeBitCast(sym, to: SLSDisplayGetCornerRadiiFn.self)
+        var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(16, &displays, &count) == .success else { return 0.0 }
+        for i in 0..<Int(count) {
+            let did = displays[i]
+            guard CGDisplayIsBuiltin(did) != 0 else { continue }
+            var br: Double = 0, bl: Double = 0, tr: Double = 0, tl: Double = 0
+            if fn(did, &br, &bl, &tr, &tl) == .success {
+                let top = max(tl, tr)
+                if top.isFinite && top > 0.5 { return top }
+            }
+        }
+        return 0.0
     }
 
     private func startStatusMonitoring() {
@@ -849,422 +1019,26 @@ final class SettingsStore: ObservableObject {
             nil,
             .deliverImmediately
         )
+        CFNotificationCenterAddObserver(
+            center,
+            observer,
+            callback,
+            kWindowServerStatusNotificationName as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    func monitorWhileOpen(_ open: Bool) {
+        statusTimer?.invalidate()
+        statusTimer = nil
+        guard open else { return }
+        refreshStatus()
         statusTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.refreshStatus()
             }
         }
-    }
-}
-
-// MARK: - SwiftUI Views
-
-struct SliderRow: View {
-    let title: String
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let step: Double
-    let unit: String
-    let decimals: Int
-    var disabled: Bool = false
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Text(title)
-                .frame(width: 135, alignment: .leading)
-            Slider(value: $value, in: range, step: step)
-                .disabled(disabled)
-            Text(formattedValue)
-                .font(.system(.body, design: .monospaced).monospacedDigit())
-                .foregroundStyle(disabled ? .tertiary : .secondary)
-                .frame(width: 68, alignment: .trailing)
-        }
-    }
-
-    private var formattedValue: String {
-        let format = decimals == 0 ? "%.0f" : "%.\(decimals)f"
-        return "\(String(format: format, value)) \(unit)"
-    }
-}
-
-struct StatusBadge: View {
-    let status: InjectionStatus
-    let enabled: Bool
-    let serviceState: ServiceState
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 8, height: 8)
-            Text(label)
-                .font(.callout.weight(.medium))
-            Spacer()
-            Text(pillLabel)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(pillColor)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule()
-                        .fill(pillColor.opacity(0.14))
-                )
-        }
-        .padding(.vertical, 2)
-    }
-
-    private var dotColor: Color {
-        if !serviceState.isInstalled { return .orange }
-        if !enabled {
-            switch status {
-            case .notLoaded: return .secondary
-            case .active: return .orange
-            case .menuBarNotRunning: return .red
-            }
-        }
-        switch status {
-        case .active: return .green
-        case .notLoaded: return .orange
-        case .menuBarNotRunning: return .red
-        }
-    }
-
-    private var label: String {
-        if !serviceState.isInstalled {
-            return "Setup Required — Click Set Up Below"
-        }
-        if !enabled {
-            switch status {
-            case .notLoaded:
-                return "LarpNotch Off (Stock MenuBarAgent)"
-            case .active(let pid):
-                return serviceState.daemonPID != nil
-                    ? "Disabling LarpNotch (PID \(pid))…"
-                    : "LarpNotch Off (Paused in PID \(pid))"
-            case .menuBarNotRunning:
-                return "MenuBarAgent Not Running"
-            }
-        }
-        switch status {
-        case .active(let pid):
-            return "LarpNotch Active (PID \(pid))"
-        case .notLoaded(let pid):
-            if serviceState.daemonPID != nil {
-                return "Activating in MenuBarAgent…"
-            }
-            if let pid {
-                return "LarpNotch Not Loaded (PID \(pid))"
-            }
-            return "LarpNotch Not Loaded"
-        case .menuBarNotRunning:
-            return "MenuBarAgent Not Running"
-        }
-    }
-
-    private var pillLabel: String {
-        switch serviceState {
-        case .running: return "Persistent"
-        case .updateAvailable: return "Update Ready"
-        case .stopped: return "Service Stopped"
-        case .notInstalled: return "Not Set Up"
-        }
-    }
-
-    private var pillColor: Color {
-        switch serviceState {
-        case .running: return .secondary
-        case .updateAvailable: return .blue
-        case .stopped, .notInstalled: return .orange
-        }
-    }
-}
-
-struct SettingsRootView: View {
-    @ObservedObject var store: SettingsStore
-    @State private var showUninstallConfirm = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                Section {
-                    Toggle(isOn: $store.config.enabled) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Enable LarpNotch")
-                                .font(.body.weight(.semibold))
-                            Text("Persists across MenuBarAgent restarts and macOS reboots.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .toggleStyle(.switch)
-
-                    StatusBadge(
-                        status: store.status,
-                        enabled: store.config.enabled,
-                        serviceState: store.serviceState
-                    )
-                }
-
-                Section {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Background Service")
-                                .font(.body)
-                            Text(serviceSubtitle)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        serviceButtons
-                    }
-
-                    if case .enabled = store.sipState {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text("System Integrity Protection (SIP) is enabled. Boot into macOS Recovery and run `csrutil disable` so LarpNotch can load into MenuBarAgent.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    if let err = store.setupError {
-                        HStack(alignment: .top, spacing: 8) {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.red)
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                    }
-                } header: {
-                    Text("Setup & Persistence")
-                }
-
-                Section {
-                    Toggle("Square Top Corners (Dock to Bezel)", isOn: $store.config.squareTopCorners)
-                    SliderRow(
-                        title: "Concave Ear Radius",
-                        value: $store.config.earRadius,
-                        range: 0...16,
-                        step: 0.5,
-                        unit: "pt",
-                        decimals: 1,
-                        disabled: !store.config.enabled || !store.config.squareTopCorners
-                    )
-                } header: {
-                    Text("Notch Styling")
-                } footer: {
-                    Text("Updates live in MenuBarAgent. Set ear radius to 0 pt to disable concave bezel fillets.")
-                }
-                .disabled(!store.config.enabled)
-                .opacity(store.config.enabled ? 1.0 : 0.55)
-
-                Section {
-                    SliderRow(
-                        title: "Horizontal Padding",
-                        value: $store.config.paddingX,
-                        range: -20...20,
-                        step: 0.5,
-                        unit: "pt",
-                        decimals: 1,
-                        disabled: !store.config.enabled
-                    )
-                    SliderRow(
-                        title: "Vertical Padding",
-                        value: $store.config.paddingY,
-                        range: -20...20,
-                        step: 0.5,
-                        unit: "pt",
-                        decimals: 1,
-                        disabled: !store.config.enabled
-                    )
-                    Toggle("Force HUD Frame", isOn: $store.config.forceHUDFrame)
-                } header: {
-                    Text("Layout & Geometry")
-                }
-                .disabled(!store.config.enabled)
-                .opacity(store.config.enabled ? 1.0 : 0.55)
-
-                Section {
-                    SliderRow(
-                        title: "Expanded Width",
-                        value: $store.config.expandedWidth,
-                        range: 300...550,
-                        step: 2,
-                        unit: "pt",
-                        decimals: 0,
-                        disabled: !store.config.enabled
-                    )
-                    SliderRow(
-                        title: "Now Playing Width",
-                        value: $store.config.nowPlayingWidth,
-                        range: 286...500,
-                        step: 2,
-                        unit: "pt",
-                        decimals: 0,
-                        disabled: !store.config.enabled
-                    )
-                } header: {
-                    Text("Expanded Widths")
-                } footer: {
-                    Text("Expanded width updates take effect on new Live Activities; Now Playing width applies on service relaunch.")
-                }
-                .disabled(!store.config.enabled)
-                .opacity(store.config.enabled ? 1.0 : 0.55)
-
-                Section {
-                    Link(destination: URL(string: "https://larpdot.luminescent.dev")!) {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Also check out LarpDot")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                Text("LarpDot brings a customizable Dynamic Island overlay to Android with music playback, live activities, and custom presets")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer()
-                            Image(systemName: "arrow.up.right.square")
-                                .foregroundStyle(.secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .formStyle(.grouped)
-            .onChange(of: store.config.enabled) { _, newValue in
-                store.handleEnabledChanged(newValue)
-            }
-            .onChange(of: store.config) { oldValue, newValue in
-                if oldValue.enabled == newValue.enabled {
-                    store.scheduleSave()
-                }
-            }
-
-            Divider()
-
-            HStack(spacing: 10) {
-                Button("Reset to Defaults") {
-                    store.resetToDefaults()
-                }
-                .disabled(store.config == .defaults)
-
-                Spacer()
-
-                if let msg = store.statusMessage {
-                    Text(msg)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-
-                Button(store.isRestarting ? "Restarting…" : "Restart MenuBarAgent") {
-                    store.restartMenuBarAgent()
-                }
-                .disabled(store.isRestarting)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.bar)
-        }
-        .frame(width: 520, height: 710)
-        .alert("Uninstall Background Service?", isPresented: $showUninstallConfirm) {
-            Button("Cancel", role: .cancel) {}
-            Button("Uninstall", role: .destructive) {
-                store.uninstallService()
-            }
-        } message: {
-            Text("This removes the LarpNotch LaunchDaemon and restores stock MenuBarAgent. Your saved preferences in ~/.config/larpnotch.json will be kept.")
-        }
-    }
-
-    private var serviceSubtitle: String {
-        switch store.serviceState {
-        case .running(let pid):
-            let sipSuffix = store.sipState == .disabled ? " · SIP disabled" : ""
-            return "Installed & running (PID \(pid))\(sipSuffix)"
-        case .updateAvailable:
-            return "App bundle contains a newer version — click Update to apply."
-        case .stopped:
-            return "Installed but not running — click Start to re-enable."
-        case .notInstalled:
-            return "Installs the persistent LaunchDaemon & hook library from inside this app."
-        }
-    }
-
-    @ViewBuilder
-    private var serviceButtons: some View {
-        if store.isRunningSetup {
-            ProgressView()
-                .controlSize(.small)
-        } else {
-            switch store.serviceState {
-            case .notInstalled:
-                Button("Set Up…") {
-                    store.installOrUpdateService()
-                }
-                .buttonStyle(.borderedProminent)
-            case .stopped:
-                HStack(spacing: 6) {
-                    Button("Start…") {
-                        store.installOrUpdateService()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Button("Uninstall…") {
-                        showUninstallConfirm = true
-                    }
-                }
-            case .updateAvailable:
-                HStack(spacing: 6) {
-                    Button("Update…") {
-                        store.installOrUpdateService()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Button("Uninstall…") {
-                        showUninstallConfirm = true
-                    }
-                }
-            case .running:
-                HStack(spacing: 6) {
-                    Button("Reinstall…") {
-                        store.installOrUpdateService()
-                    }
-                    Button("Uninstall…") {
-                        showUninstallConfirm = true
-                    }
-                }
-            }
-        }
-    }
-}
-
-final class LarpNotchAppDelegate: NSObject, NSApplicationDelegate {
-    private var window: NSWindow?
-    private var store: SettingsStore?
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let store = SettingsStore()
-        self.store = store
-
-        let hosting = NSHostingController(rootView: SettingsRootView(store: store))
-        let win = NSWindow(contentViewController: hosting)
-        win.title = "LarpNotch"
-        win.styleMask = [.titled, .closable, .miniaturizable]
-        win.isReleasedWhenClosed = false
-        win.center()
-        win.makeKeyAndOrderFront(nil)
-        self.window = win
-
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
     }
 }
 
@@ -1277,6 +1051,6 @@ struct LarpNotchAppMain {
         let app = NSApplication.shared
         let delegate = LarpNotchAppDelegate()
         app.delegate = delegate
-        app.run()
+        withExtendedLifetime(delegate) { app.run() }
     }
 }

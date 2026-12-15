@@ -1,2 +1,55 @@
-/cache/
+# Local builds, extracted system files and generated diagnostics
 /build/
+/cache/
+/reports/
+/dist/
+/LarpNotch*.zip
+/LarpNotch*.dmg
+/LarpNotch*.pkg
+/update.json
+*.log
+*.crash
+*.ips
+
+# macOS and Xcode
+.DS_Store
+._*
+DerivedData/
+/.build/
+xcuserdata/
+*.xcuserstate
+*.xcarchive/
+*.xcresult/
+*.app/
+*.dSYM/
+*.dylib
+*.o
+*.swiftmodule
+*.swiftdoc
+*.swiftsourceinfo
+*.swiftdeps
+*.profraw
+*.profdata
+
+# Local settings and signing material
+/larpnotch.json
+/notchisland.json
+/.config/larpnotch.json
+/.config/notchisland.json
+*.local.xcconfig
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pfx
+*.keychain-db
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.venv/

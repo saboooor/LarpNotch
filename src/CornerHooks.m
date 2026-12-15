@@ -11,6 +11,7 @@ typedef void (*SetMaskedCornersIMP)(CALayer *, SEL, CACornerMask);
 typedef void (*SetMasksToBoundsIMP)(CALayer *, SEL, BOOL);
 typedef void (*SetHiddenIMP)(CALayer *, SEL, BOOL);
 typedef void (*SetOpacityIMP)(CALayer *, SEL, float);
+typedef void (*SetBackgroundColorIMP)(CALayer *, SEL, CGColorRef);
 typedef void (*AddSublayerIMP)(CALayer *, SEL, CALayer *);
 typedef void (*InsertSublayerAtIndexIMP)(CALayer *, SEL, CALayer *, unsigned int);
 typedef void (*InsertSublayerRelativeIMP)(CALayer *, SEL, CALayer *, CALayer *);
@@ -40,6 +41,8 @@ typedef void (*WinSetFrameDisplayAnimateIMP)(NSWindow *, SEL, NSRect, BOOL, BOOL
 @optional
 - (NSString *)type;
 - (NSString *)name;
+- (BOOL)isEnabled;
+- (void)setEnabled:(BOOL)enabled;
 @end
 
 @interface NITopOverlayAttachment : NSObject {
@@ -87,6 +90,7 @@ static SetMaskedCornersIMP origSetMaskedCorners;
 static SetMasksToBoundsIMP origSetMasksToBounds;
 static SetHiddenIMP origSetHidden;
 static SetOpacityIMP origSetOpacity;
+static SetBackgroundColorIMP origSetBackgroundColor;
 static AddSublayerIMP origAddSublayer;
 static InsertSublayerAtIndexIMP origInsertSublayerAtIndex;
 static InsertSublayerRelativeIMP origInsertSublayerBelow;
@@ -107,6 +111,8 @@ static WinSetFrameDisplayAnimateIMP origWinSetFrameDisplayAnimate;
 
 static os_log_t cornerLog;
 static BOOL squareTopCornersEnabled;
+static BOOL floatingBubblesEnabled;
+static BOOL matchCornerRadiusEnabled;
 static CGFloat configuredEarRadius;
 static NSHashTable<CALayer *> *trackedLayers;
 static NSHashTable<NSWindow *> *trackedWindows;
@@ -114,6 +120,7 @@ static atomic_bool installed;
 static atomic_bool loggedMatch;
 static atomic_bool loggedDock;
 static atomic_bool loggedMetaball;
+static atomic_bool loggedFloatingBlur;
 static atomic_bool loggedOverlay;
 static atomic_bool loggedWindow;
 static atomic_bool loggedPM;
@@ -124,7 +131,12 @@ static const void *const kViewDockedKey = &kViewDockedKey;
 static const void *const kPMBindingKey = &kPMBindingKey;
 static const void *const kPMStateKey = &kPMStateKey;
 static const void *const kMetaballContainerKey = &kMetaballContainerKey;
+static const void *const kOriginalMergeBlur = &kOriginalMergeBlur;
 static const void *const kTopOverlayKey = &kTopOverlayKey;
+static const void *const kBgExplicitlySetKey = &kBgExplicitlySetKey;
+static const void *const kLastDockedHeightKey = &kLastDockedHeightKey;
+static const void *const kSecondaryBubbleKey = &kSecondaryBubbleKey;
+static const void *const kHasAnimatedCornerRadiusKey = &kHasAnimatedCornerRadiusKey;
 static _Thread_local BOOL inDockedViewFrameUpdate;
 static _Thread_local BOOL inPMSetValue;
 
@@ -186,20 +198,17 @@ static NSRect extendedWindowFrameIfNeeded(NSWindow *win, NSRect frame) {
     return extended;
 }
 
+static BOOL isAlphaThreshold(id<NICAFilter> filter) {
+    NSString *type = [filter respondsToSelector:@selector(type)] ? filter.type : nil;
+    if ([type isKindOfClass:NSString.class] && [type isEqualToString:@"alphaThreshold"])
+        return YES;
+    NSString *name = [filter respondsToSelector:@selector(name)] ? filter.name : nil;
+    return [name isKindOfClass:NSString.class] && [name containsString:@"alphaThreshold"];
+}
+
 static BOOL filtersContainAlphaThreshold(NSArray *filters) {
-    if (!filters || filters.count == 0) return NO;
-    for (id filter in filters) {
-        if ([filter respondsToSelector:@selector(type)]) {
-            NSString *type = [(id<NICAFilter>)filter type];
-            if ([type isKindOfClass:[NSString class]] && [type isEqualToString:@"alphaThreshold"])
-                return YES;
-        }
-        if ([filter respondsToSelector:@selector(name)]) {
-            NSString *name = [(id<NICAFilter>)filter name];
-            if ([name isKindOfClass:[NSString class]] && [name containsString:@"alphaThreshold"])
-                return YES;
-        }
-    }
+    for (id filter in filters)
+        if (isAlphaThreshold(filter)) return YES;
     return NO;
 }
 
@@ -240,7 +249,7 @@ static BOOL isCenterHUDPillLayer(CALayer *layer) {
     if ([layer.cornerCurve isEqualToString:@"id1"])
         return YES;
 
-    if (layer.cornerRadius > 0 && name &&
+    if ((layer.cornerRadius > 0 || objc_getAssociatedObject(layer, kHasAnimatedCornerRadiusKey) != nil) && name &&
         ([name hasPrefix:@"SimpleViewDisplayItem-"] ||
          [name hasPrefix:@"BackdropViewDisplayItem-"] ||
          [name hasPrefix:@"GainMapViewDisplayItem-"])) {
@@ -248,9 +257,154 @@ static BOOL isCenterHUDPillLayer(CALayer *layer) {
             NSWindow *win = ((NSView *)layer.delegate).window;
             if (win && win.frame.size.height > 100.0)
                 return YES;
+        } else if (layer.superlayer) {
+            return YES;
         }
     }
     return NO;
+}
+
+static CGFloat containerMidXForLayer(CALayer *layer) {
+    if (!layer) return 0.0;
+    for (CALayer *anc = layer.superlayer; anc; anc = anc.superlayer) {
+        CGFloat w = anc.bounds.size.width;
+        if (w >= 400.0) return w * 0.5;
+    }
+    if ([layer.delegate isKindOfClass:NSView.class]) {
+        NSView *view = (NSView *)layer.delegate;
+        for (NSView *sv = view.superview; sv; sv = sv.superview) {
+            CGFloat w = sv.bounds.size.width;
+            if (w >= 400.0) return w * 0.5;
+        }
+        NSWindow *win = view.window;
+        if (win && win.frame.size.width >= 400.0)
+            return win.frame.size.width * 0.5;
+    }
+    return 0.0;
+}
+
+static void targetLayerGeometry(CALayer *layer, id updatedPM, id updatedVal,
+                                CGRect *outBounds, CGPoint *outPos);
+
+// Distinguish detached/secondary bubbles from the primary centered notch pill.
+// Primary notch pill always spans generously across display midX; secondary bubbles
+// originate strictly to one side of midX and remember that classification while merging.
+static BOOL isSecondaryBubbleLayerWithGeomAndMidX(CALayer *layer, CGFloat posX, CGFloat width, CGFloat midX) {
+    if (!layer) return NO;
+    if (midX <= 0.0)
+        return objc_getAssociatedObject(layer, kSecondaryBubbleKey) != nil;
+
+    // Guard uninitialized/zero-width layers so a primary pill starting at bounds=0 (e.g. x=720 or 0)
+    // is not misclassified as secondary before its width is set; a zero-width layer clearly past
+    // midX + 40 pt is still recognized immediately as a right-side secondary bubble.
+    if (width <= 0.5) {
+        if (posX > midX + 40.0) {
+            if (objc_getAssociatedObject(layer, kSecondaryBubbleKey) == nil)
+                objc_setAssociatedObject(layer, kSecondaryBubbleKey, @YES, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            return YES;
+        }
+        return objc_getAssociatedObject(layer, kSecondaryBubbleKey) != nil;
+    }
+
+    CGFloat left = posX - layer.anchorPoint.x * width;
+    CGFloat right = left + width;
+    CGFloat centerX = left + width * 0.5;
+
+    if (width >= 60.0 && left < midX - 20.0 && right > midX + 20.0) {
+        if (objc_getAssociatedObject(layer, kSecondaryBubbleKey) != nil)
+            objc_setAssociatedObject(layer, kSecondaryBubbleKey, nil, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        return NO;
+    }
+
+    if (left >= midX - 8.0 || right <= midX + 8.0 ||
+        (width < 90.0 && fabs(centerX - midX) > 24.0)) {
+        if (objc_getAssociatedObject(layer, kSecondaryBubbleKey) == nil)
+            objc_setAssociatedObject(layer, kSecondaryBubbleKey, @YES, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        return YES;
+    }
+
+    return objc_getAssociatedObject(layer, kSecondaryBubbleKey) != nil;
+}
+
+static BOOL isSecondaryBubbleLayerWithGeom(CALayer *layer, CGFloat posX, CGFloat width) {
+    return isSecondaryBubbleLayerWithGeomAndMidX(layer, posX, width, containerMidXForLayer(layer));
+}
+
+static BOOL isSecondaryBubbleLayerWithUpdatedPM(CALayer *layer, id updatedPM, id updatedVal) {
+    if (!layer) return NO;
+    CGRect targetBounds = CGRectZero;
+    CGPoint targetPos = CGPointZero;
+    targetLayerGeometry(layer, updatedPM, updatedVal, &targetBounds, &targetPos);
+    return isSecondaryBubbleLayerWithGeom(layer, targetPos.x, targetBounds.size.width);
+}
+
+static BOOL isSecondaryBubbleLayer(CALayer *layer) {
+    return isSecondaryBubbleLayerWithUpdatedPM(layer, nil, nil);
+}
+
+static BOOL shouldFloatSecondaryLayerWithUpdatedPM(CALayer *layer, id updatedPM, id updatedVal) {
+    return floatingBubblesEnabled && isSecondaryBubbleLayerWithUpdatedPM(layer, updatedPM, updatedVal);
+}
+
+static BOOL shouldFloatSecondaryLayer(CALayer *layer) {
+    return floatingBubblesEnabled && isSecondaryBubbleLayer(layer);
+}
+
+static CGFloat containerMidXForView(NSView *view) {
+    if (!view) return 0.0;
+    for (NSView *sv = view.superview; sv; sv = sv.superview) {
+        CGFloat w = sv.bounds.size.width;
+        if (w >= 400.0) return w * 0.5;
+    }
+    if (view.window && view.window.frame.size.width >= 400.0)
+        return view.window.frame.size.width * 0.5;
+    return 0.0;
+}
+
+static BOOL shouldFloatSecondaryView(NSView *view, NSRect frame) {
+    if (!floatingBubblesEnabled || !view) return NO;
+    if (view.layer) {
+        CGFloat midX = containerMidXForLayer(view.layer);
+        if (midX <= 0.0) midX = containerMidXForView(view);
+        CGFloat posX = frame.origin.x + view.layer.anchorPoint.x * frame.size.width;
+        return isSecondaryBubbleLayerWithGeomAndMidX(view.layer, posX, frame.size.width, midX);
+    }
+    CGFloat midX = containerMidXForView(view);
+    if (midX <= 0.0) return NO;
+    if (frame.size.width <= 0.5)
+        return frame.origin.x > midX + 40.0;
+    CGFloat left = frame.origin.x;
+    CGFloat right = left + frame.size.width;
+    CGFloat centerX = left + frame.size.width * 0.5;
+    if (frame.size.width >= 60.0 && left < midX - 20.0 && right > midX + 20.0) return NO;
+    return (left >= midX - 8.0 || right <= midX + 8.0 ||
+            (frame.size.width < 90.0 && fabs(centerX - midX) > 24.0));
+}
+
+static BOOL isPillBackgroundVisible(CALayer *layer, id updatedPM, id updatedVal) {
+    if (!layer) return NO;
+    CGColorRef effBg = layer.backgroundColor;
+    BOOL bgExplicit = (effBg != NULL) || (objc_getAssociatedObject(layer, kBgExplicitlySetKey) != nil);
+
+    SEL modsSel = NSSelectorFromString(@"presentationModifiers");
+    if ([layer respondsToSelector:modsSel]) {
+        NSArray * (*getMods)(id, SEL) = (NSArray * (*)(id, SEL))[layer methodForSelector:modsSel];
+        NSArray *mods = getMods ? getMods(layer, modsSel) : nil;
+        for (id modifier in mods) {
+            id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+            if ([pm additive]) continue;
+            if (![[pm keyPath] isEqualToString:@"backgroundColor"]) continue;
+            id val = (modifier == updatedPM && updatedVal) ? updatedVal : [pm value];
+            if (val && CFGetTypeID((__bridge CFTypeRef)val) == CGColorGetTypeID()) {
+                effBg = (__bridge CGColorRef)val;
+                bgExplicit = YES;
+            }
+        }
+    }
+
+    if (effBg != NULL)
+        return CGColorGetAlpha(effBg) > 0.001;
+    return !bgExplicit;
 }
 
 static BOOL isEarHostPillLayer(CALayer *layer) {
@@ -296,10 +450,23 @@ static CGFloat savedTopShift(CALayer *layer) {
     return num ? (CGFloat)[num doubleValue] : 0.0;
 }
 
+static CGFloat savedLastDockedHeight(CALayer *layer) {
+    NSNumber *num = objc_getAssociatedObject(layer, kLastDockedHeightKey);
+    return num ? (CGFloat)[num doubleValue] : 0.0;
+}
+
+static void setSavedLastDockedHeight(CALayer *layer, CGFloat height) {
+    objc_setAssociatedObject(layer, kLastDockedHeightKey,
+                             height > 0.0 ? @(height) : nil,
+                             OBJC_ASSOCIATION_COPY_NONATOMIC);
+}
+
 static void setSavedTopShift(CALayer *layer, CGFloat shift) {
     objc_setAssociatedObject(layer, kTopShiftKey,
                              shift > 0.0 ? @(shift) : nil,
                              OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (shift <= 0.0)
+        setSavedLastDockedHeight(layer, 0.0);
 }
 
 static CGFloat savedOrigY(CALayer *layer) {
@@ -346,6 +513,8 @@ static void adjustBoundsHeightByDelta(CALayer *layer, CGFloat delta) {
     bounds.size.height += delta;
     if (bounds.size.height < 0.0) bounds.size.height = 0.0;
     origSetBounds(layer, @selector(setBounds:), bounds);
+    if (savedTopShift(layer) > 0.0)
+        setSavedLastDockedHeight(layer, bounds.size.height);
 }
 
 static void logDockOnce(const char *clsName, NSString *name, CGFloat origY, CGFloat newY, CGFloat newHeight, CGFloat ext) {
@@ -389,6 +558,7 @@ static void applyDockedViewFrame(NSView *view, CALayer *layer, NSRect frame, CGF
         trackLayer(layer);
         setSavedOrigY(layer, origY, YES);
         setSavedTopShift(layer, shift);
+        setSavedLastDockedHeight(layer, frame.size.height);
     }
 
     BOOL prev = inDockedViewFrameUpdate;
@@ -409,6 +579,8 @@ static BOOL dockViewToTopIfNeeded(NSView *view, CALayer *layer) {
     NSRect vf = view.frame;
     if (vf.size.width <= 0.0 || vf.size.height <= 0.0)
         return NO;
+    if (shouldFloatSecondaryView(view, vf))
+        return NO;
     CGFloat ext = topExtensionForLayer(layer);
     if (isViewAlreadyDocked(view) && layer) {
         CGFloat prevShift = savedTopShift(layer);
@@ -420,6 +592,7 @@ static BOOL dockViewToTopIfNeeded(NSView *view, CALayer *layer) {
                 vf.origin.y = -ext;
                 vf.size.height += delta;
                 setSavedTopShift(layer, newShift);
+                setSavedLastDockedHeight(layer, vf.size.height);
                 BOOL prev = inDockedViewFrameUpdate;
                 inDockedViewFrameUpdate = YES;
                 origViewSetFrame(view, @selector(setFrame:), vf);
@@ -439,15 +612,65 @@ static BOOL dockViewToTopIfNeeded(NSView *view, CALayer *layer) {
     return NO;
 }
 
-static void dockLayerToTopIfNeeded(CALayer *layer) {
-    if (!squareTopCornersEnabled) return;
+static void dockLayerModelDirectIfNeeded(CALayer *layer, BOOL syncPMs) {
+    if (!squareTopCornersEnabled || !layer) return;
     if (layer.anchorPoint.y != 0.0) return;
     if (layer.bounds.size.width <= 0.0 || layer.bounds.size.height <= 0.0) return;
     trackLayer(layer);
 
     if ([layer.delegate isKindOfClass:NSView.class]) {
-        if (dockViewToTopIfNeeded((NSView *)layer.delegate, layer))
-            return;
+        NSView *view = (NSView *)layer.delegate;
+        if (view.isFlipped) {
+            NSRect vf = view.frame;
+            CGFloat ext = topExtensionForLayer(layer);
+            if (vf.size.width > 0.0 && vf.size.height > 0.0) {
+                if (isViewAlreadyDocked(view)) {
+                    CGFloat prevShift = savedTopShift(layer);
+                    if (prevShift > 0.0 && vf.origin.y < 0.0 && !isDockedYForExt(vf.origin.y, ext)) {
+                        CGFloat delta = ext - (-vf.origin.y);
+                        CGFloat newShift = prevShift + delta;
+                        if (newShift > 0.0) {
+                            CGFloat origY = vf.origin.y;
+                            vf.origin.y = -ext;
+                            vf.size.height += delta;
+                            setSavedTopShift(layer, newShift);
+                            setSavedLastDockedHeight(layer, vf.size.height);
+                            BOOL prev = inDockedViewFrameUpdate;
+                            inDockedViewFrameUpdate = YES;
+                            origViewSetFrame(view, @selector(setFrame:), vf);
+                            syncBackedLayerFrameIfGated(layer, vf);
+                            inDockedViewFrameUpdate = prev;
+                            if (syncPMs)
+                                syncAttachedPresentationModifiersForDocking(layer, newShift, prevShift, ext);
+                            logDockOnce(class_getName(object_getClass(layer)),
+                                        layer.name, origY, vf.origin.y, vf.size.height, ext);
+                            return;
+                        }
+                    }
+                }
+                if (isDockableTopYForExt(vf.origin.y, ext)) {
+                    CGFloat origY = vf.origin.y;
+                    CGFloat shift = origY + ext;
+                    CGFloat prevShift = savedTopShift(layer);
+                    vf.origin.y = -ext;
+                    vf.size.height += shift;
+                    setViewDocked(view, YES);
+                    setSavedOrigY(layer, origY, YES);
+                    setSavedTopShift(layer, shift);
+                    setSavedLastDockedHeight(layer, vf.size.height);
+                    BOOL prev = inDockedViewFrameUpdate;
+                    inDockedViewFrameUpdate = YES;
+                    origViewSetFrame(view, @selector(setFrame:), vf);
+                    syncBackedLayerFrameIfGated(layer, vf);
+                    inDockedViewFrameUpdate = prev;
+                    if (syncPMs)
+                        syncAttachedPresentationModifiersForDocking(layer, shift, prevShift, ext);
+                    logDockOnce(class_getName(object_getClass(layer)),
+                                layer.name, origY, vf.origin.y, vf.size.height, ext);
+                    return;
+                }
+            }
+        }
     }
 
     CGFloat ext = topExtensionForLayer(layer);
@@ -462,7 +685,8 @@ static void dockLayerToTopIfNeeded(CALayer *layer) {
             pos.y = -ext;
             origSetPosition(layer, @selector(setPosition:), pos);
             adjustBoundsHeightByDelta(layer, delta);
-            syncAttachedPresentationModifiersForDocking(layer, newShift, prevShift, ext);
+            if (syncPMs)
+                syncAttachedPresentationModifiersForDocking(layer, newShift, prevShift, ext);
             logDockOnce(class_getName(object_getClass(layer)), layer.name, currentY, pos.y, layer.bounds.size.height, ext);
         }
     } else if (isDockableTopYForExt(currentY, ext)) {
@@ -473,12 +697,22 @@ static void dockLayerToTopIfNeeded(CALayer *layer) {
         pos.y = -ext;
         origSetPosition(layer, @selector(setPosition:), pos);
         adjustBoundsHeightByDelta(layer, shift - prevShift);
-        syncAttachedPresentationModifiersForDocking(layer, shift, prevShift, ext);
+        if (syncPMs)
+            syncAttachedPresentationModifiersForDocking(layer, shift, prevShift, ext);
         logDockOnce(class_getName(object_getClass(layer)), layer.name, currentY, pos.y, layer.bounds.size.height, ext);
     }
 }
 
-static void undockLayerIfNeeded(CALayer *layer) {
+static void dockLayerToTopIfNeeded(CALayer *layer) {
+    if (!squareTopCornersEnabled) return;
+    if (shouldFloatSecondaryLayer(layer)) return;
+    dockLayerModelDirectIfNeeded(layer, YES);
+}
+
+static void restorePresentationModifiersForUndockSkipping(CALayer *layer, id skipModifier);
+static void restorePresentationModifiersForUndock(CALayer *layer);
+
+static void undockLayerModelOnlyIfNeeded(CALayer *layer) {
     if (!layer) return;
     CGFloat shift = savedTopShift(layer);
     if (shift <= 0.0) return;
@@ -505,6 +739,38 @@ static void undockLayerIfNeeded(CALayer *layer) {
     pos.y = origY;
     origSetPosition(layer, @selector(setPosition:), pos);
     adjustBoundsHeightByDelta(layer, -shift);
+}
+
+static void undockLayerIfNeeded(CALayer *layer) {
+    if (!layer) return;
+    restorePresentationModifiersForUndock(layer);
+    undockLayerModelOnlyIfNeeded(layer);
+}
+
+static void restoreSecondaryCornerAndOverlayState(CALayer *layer) {
+    if (!layer) return;
+    if (isCenterHUDPillLayer(layer)) {
+        CACornerMask allCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
+                                  kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+        if (layer.maskedCorners != allCorners)
+            origSetMaskedCorners(layer, @selector(setMaskedCorners:), allCorners);
+    }
+    NITopOverlayAttachment *ov = objc_getAssociatedObject(layer, kTopOverlayKey);
+    if (ov) {
+        origSetHidden(ov->overlay, @selector(setHidden:), YES);
+        if (ov->clearedMasksToBounds) {
+            ov->clearedMasksToBounds = NO;
+            origSetMasksToBounds(layer, @selector(setMasksToBounds:), YES);
+        }
+    }
+}
+
+static void floatSecondaryLayerIfNeeded(CALayer *layer, id skipModifier) {
+    if (!layer) return;
+    trackLayer(layer);
+    restorePresentationModifiersForUndockSkipping(layer, skipModifier);
+    undockLayerModelOnlyIfNeeded(layer);
+    restoreSecondaryCornerAndOverlayState(layer);
 }
 
 static BOOL isDockableCenterHUDLayer(CALayer *layer) {
@@ -568,14 +834,18 @@ static CGPathRef createUnifiedTopOverlayPath(CGFloat w, CGFloat h, CGFloat cr,
     // Visible height below the screen top edge (excluding any above-screen metaball bleed).
     CGFloat visibleH = flipped ? fmax(0.0, h - screenTopY) : h;
     // Clamp depth so the top-corner fill and concave ears never encroach on the pill's bottom rounded corners.
-    CGFloat maxSafeDepth = (cr > 0.0 && visibleH > cr) ? (visibleH - cr) : (visibleH * 0.5);
+    // Cover the full top continuous-squircle shoulder (~1.55 * cr, clamped to visibleH/2) and fall back
+    // to visibleH/2 (up to 24 pt) when cr == 0 so compact circles never pinch beneath a thin top hat.
+    CGFloat halfH = visibleH * 0.5;
+    CGFloat maxSafeDepth = (cr > 0.0 && visibleH > cr) ? (visibleH - cr) : halfH;
     if (maxSafeDepth < 0.0) maxSafeDepth = 0.0;
     CGFloat maxEar = fmin(maxSafeDepth, w * 0.5);
 
     CGFloat rL = (leftEarRadius > 0.0) ? fmin(leftEarRadius, maxEar) : 0.0;
     CGFloat rR = (rightEarRadius > 0.0) ? fmin(rightEarRadius, maxEar) : 0.0;
     CGFloat maxR = fmax(rL, rR);
-    CGFloat desiredFill = fmax(maxR, (cr > 0.0) ? fmin(cr, visibleH * 0.5) : 4.0);
+    CGFloat cornerCover = (cr > 0.0) ? fmin(cr * 1.55, halfH) : fmin(halfH, 24.0);
+    CGFloat desiredFill = fmax(maxR, cornerCover);
     CGFloat fillDepth = fmin(maxSafeDepth, desiredFill);
     if (fillDepth < maxR) fillDepth = maxR;
 
@@ -755,19 +1025,37 @@ static void effectiveLayerGeometry(CALayer *layer, id updatedPM, id updatedVal,
             mods = getMods ? getMods(layer, modsSel) : nil;
         }
 
+        BOOL appliedUpdatedPM = NO;
         // Pass 1: non-additive overrides.
         for (id modifier in mods) {
             id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
             if ([pm additive]) continue;
-            id val = (modifier == updatedPM && updatedVal) ? updatedVal : [pm value];
+            BOOL isUpdated = (modifier == updatedPM && updatedVal != nil);
+            if (isUpdated) appliedUpdatedPM = YES;
+            id val = isUpdated ? updatedVal : [pm value];
             applyModifierValueToGeometry([pm keyPath], val, NO, &effBounds, &effPos, &effOpacity, &effCR);
+        }
+        if (updatedPM && updatedVal && !appliedUpdatedPM) {
+            id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)updatedPM;
+            if (![pm additive]) {
+                applyModifierValueToGeometry([pm keyPath], updatedVal, NO, &effBounds, &effPos, &effOpacity, &effCR);
+                appliedUpdatedPM = YES;
+            }
         }
         // Pass 2: additive deltas.
         for (id modifier in mods) {
             id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
             if (![pm additive]) continue;
-            id val = (modifier == updatedPM && updatedVal) ? updatedVal : [pm value];
+            BOOL isUpdated = (modifier == updatedPM && updatedVal != nil);
+            if (isUpdated) appliedUpdatedPM = YES;
+            id val = isUpdated ? updatedVal : [pm value];
             applyModifierValueToGeometry([pm keyPath], val, YES, &effBounds, &effPos, &effOpacity, &effCR);
+        }
+        if (updatedPM && updatedVal && !appliedUpdatedPM) {
+            id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)updatedPM;
+            if ([pm additive]) {
+                applyModifierValueToGeometry([pm keyPath], updatedVal, YES, &effBounds, &effPos, &effOpacity, &effCR);
+            }
         }
     }
 
@@ -781,10 +1069,121 @@ static void effectiveLayerGeometry(CALayer *layer, id updatedPM, id updatedVal,
     if (outCornerRadius) *outCornerRadius = effCR;
 }
 
-static void computeEarRadiiForLayer(CALayer *pill, CGRect effBounds, CGPoint effPos,
+// Compute non-additive target geometry (model + non-additive PMs, ignoring decaying additive
+// spring deltas) for primary-vs-secondary bubble classification so swapping bubbles classify as
+// floating on frame 0 instead of waiting for additive spring offsets to decay.
+static void targetLayerGeometry(CALayer *layer, id updatedPM, id updatedVal,
+                                CGRect *outBounds, CGPoint *outPos) {
+    CGRect targetBounds = layer ? layer.bounds : CGRectZero;
+    CGPoint targetPos = layer ? layer.position : CGPointZero;
+    float dummyOpacity = 0.0f;
+
+    if (layer) {
+        SEL modsSel = NSSelectorFromString(@"presentationModifiers");
+        NSArray *mods = nil;
+        if ([layer respondsToSelector:modsSel]) {
+            NSArray * (*getMods)(id, SEL) = (NSArray * (*)(id, SEL))[layer methodForSelector:modsSel];
+            mods = getMods ? getMods(layer, modsSel) : nil;
+        }
+        BOOL appliedUpdatedPM = NO;
+        for (id modifier in mods) {
+            id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+            if ([pm additive]) continue;
+            BOOL isUpdated = (modifier == updatedPM && updatedVal != nil);
+            if (isUpdated) appliedUpdatedPM = YES;
+            id val = isUpdated ? updatedVal : [pm value];
+            applyModifierValueToGeometry([pm keyPath], val, NO, &targetBounds, &targetPos, &dummyOpacity, NULL);
+        }
+        if (updatedPM && updatedVal && !appliedUpdatedPM) {
+            id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)updatedPM;
+            if (![pm additive])
+                applyModifierValueToGeometry([pm keyPath], updatedVal, NO, &targetBounds, &targetPos, &dummyOpacity, NULL);
+        }
+        if (targetBounds.size.width <= 0.5) {
+            CGRect effBounds = CGRectZero;
+            CGPoint effPos = CGPointZero;
+            effectiveLayerGeometry(layer, updatedPM, updatedVal, &effBounds, &effPos, NULL, NULL);
+            if (effBounds.size.width > 0.5) {
+                targetBounds = effBounds;
+                targetPos = effPos;
+            }
+        }
+    }
+
+    if (targetBounds.size.width < 0.0) targetBounds.size.width = 0.0;
+    if (targetBounds.size.height < 0.0) targetBounds.size.height = 0.0;
+    if (outBounds) *outBounds = targetBounds;
+    if (outPos) *outPos = targetPos;
+}
+
+static BOOL earsEnabledForCurrentConfig(void) {
+    return matchCornerRadiusEnabled || configuredEarRadius > 0.0;
+}
+
+static CGFloat desiredEarRadiusForCornerRadius(CGFloat cr) {
+    if (matchCornerRadiusEnabled)
+        return (cr > 0.0) ? cr : 0.0;
+    return configuredEarRadius;
+}
+
+static NSScreen *hostingScreenForLayer(CALayer *layer) {
+    for (CALayer *cur = layer; cur; cur = cur.superlayer) {
+        if ([cur.delegate isKindOfClass:[NSView class]]) {
+            NSWindow *w = ((NSView *)cur.delegate).window;
+            if (w && w.screen) return w.screen;
+            if (w) {
+                CGFloat midX = NSMidX(w.frame);
+                for (NSScreen *s in [NSScreen screens]) {
+                    if (midX >= NSMinX(s.frame) && midX <= NSMaxX(s.frame))
+                        return s;
+                }
+            }
+        }
+    }
+    return [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+}
+
+static CGFloat hardwareNotchEarScaleForLayer(CALayer *pill, CGRect effBounds, CGPoint effPos) {
+    if (!pill || effBounds.size.width < 1.0 || effBounds.size.height < 1.0) return 1.0;
+    NSScreen *screen = hostingScreenForLayer(pill);
+    if (!screen) return 1.0;
+
+    // Real hardware notch dimensions (safeAreaInsets / auxiliaryTop*Area are untouched by ScreenHooks).
+    CGFloat notchH = screen.safeAreaInsets.top;
+    if (notchH <= 0.5) return 1.0;
+    NSRect auxL = screen.auxiliaryTopLeftArea;
+    NSRect auxR = screen.auxiliaryTopRightArea;
+    if (auxL.size.width <= 0.0 || auxR.size.width <= 0.0) return 1.0;
+
+    CGFloat notchLeft = NSMaxX(auxL) - screen.frame.origin.x;
+    CGFloat notchRight = NSMinX(auxR) - screen.frame.origin.x;
+    CGFloat notchW = notchRight - notchLeft;
+    if (notchW <= 1.0) return 1.0;
+
+    CGFloat pillLeft = effPos.x - pill.anchorPoint.x * effBounds.size.width;
+    CGFloat pillCenterX = pillLeft + effBounds.size.width * 0.5;
+    CGFloat notchCenterX = (notchLeft + notchRight) * 0.5;
+    if (fabs(pillCenterX - notchCenterX) > 24.0)
+        return 1.0;
+
+    BOOL flipped = isLayerFlipped(pill);
+    CGFloat screenTopY = flipped ? fmax(0.0, -effPos.y) : effBounds.size.height;
+    CGFloat visibleH = flipped ? fmax(0.0, effBounds.size.height - screenTopY) : effBounds.size.height;
+
+    // No software ears while idle inside the physical hardware notch; smoothly ramp in as an
+    // activity/island expands past the hardware notch silhouette.
+    CGFloat excessW = fmax(0.0, effBounds.size.width - (notchW + 2.5));
+    CGFloat excessH = fmax(0.0, visibleH - (notchH + 2.5));
+    if (excessW <= 0.0 && excessH <= 0.0)
+        return 0.0;
+    return fmin(1.0, fmax(excessW / 16.0, excessH / 10.0));
+}
+
+static void computeEarRadiiForLayer(CALayer *pill, CGRect effBounds, CGPoint effPos, CGFloat effCR,
                                     CGFloat *outLeftR, CGFloat *outRightR) {
-    CGFloat leftR = configuredEarRadius;
-    CGFloat rightR = configuredEarRadius;
+    CGFloat baseR = desiredEarRadiusForCornerRadius(effCR) * hardwareNotchEarScaleForLayer(pill, effBounds, effPos);
+    CGFloat leftR = baseR;
+    CGFloat rightR = baseR;
     if (leftR > 0.0 && pill && effBounds.size.width >= 1.0 && isMetaballContainerLayer(pill.superlayer)) {
         CGFloat pillLeft = effPos.x - pill.anchorPoint.x * effBounds.size.width;
         CGFloat pillRight = pillLeft + effBounds.size.width;
@@ -796,7 +1195,8 @@ static void computeEarRadiiForLayer(CALayer *pill, CGRect effBounds, CGPoint eff
             CGPoint sibPos = CGPointZero;
             float sibOpacity = 0.0f;
             effectiveLayerGeometry(sib, nil, nil, &sibBounds, &sibPos, &sibOpacity, NULL);
-            if (sibOpacity <= 0.01f || sibBounds.size.width < 1.0 || sibBounds.size.height < 1.0)
+            if (sibOpacity <= 0.01f || sibBounds.size.width < 1.0 || sibBounds.size.height < 1.0 ||
+                !isPillBackgroundVisible(sib, nil, nil))
                 continue;
 
             CGFloat sibLeft = sibPos.x - sib.anchorPoint.x * sibBounds.size.width;
@@ -821,15 +1221,15 @@ static void computeEarRadiiForLayer(CALayer *pill, CGRect effBounds, CGPoint eff
 }
 
 static void syncTopOverlayGeometry(CALayer *pill, CGRect bounds, CGPoint pos,
-                                   float opacity, BOOL hidden, CGFloat cr,
-                                   CGFloat leftR, CGFloat rightR) {
+                                   float opacity, BOOL hidden, BOOL bgVisible, CGFloat cr,
+                                   CGFloat leftR, CGFloat rightR, BOOL floatSecondary) {
     if (!pill) return;
     NITopOverlayAttachment *ov = objc_getAssociatedObject(pill, kTopOverlayKey);
     if (!ov) return;
 
     CGFloat width = bounds.size.width;
     CGFloat height = bounds.size.height;
-    BOOL active = squareTopCornersEnabled && isEarHostPillLayer(pill);
+    BOOL active = squareTopCornersEnabled && isEarHostPillLayer(pill) && !floatSecondary;
     if (!active) {
         origSetHidden(ov->overlay, @selector(setHidden:), YES);
         if (ov->clearedMasksToBounds) {
@@ -843,7 +1243,7 @@ static void syncTopOverlayGeometry(CALayer *pill, CGRect bounds, CGPoint pos,
     // masksToBounds preserves its rounded bottom corners while letting the unified top-fill +
     // concave ear shape extend to [-leftR .. width+rightR] and inherit all native
     // position/transform/opacity animations without clipping.
-    if (configuredEarRadius > 0.0) {
+    if (earsEnabledForCurrentConfig()) {
         if (pill.masksToBounds) {
             ov->clearedMasksToBounds = YES;
             origSetMasksToBounds(pill, @selector(setMasksToBounds:), NO);
@@ -859,7 +1259,7 @@ static void syncTopOverlayGeometry(CALayer *pill, CGRect bounds, CGPoint pos,
     BOOL flipped = isLayerFlipped(pill);
     CGFloat screenTopY = flipped ? fmax(0.0, -pos.y) : height;
     BOOL docked = (savedTopShift(pill) > 0.0) || (flipped && pos.y <= -0.5);
-    BOOL shouldHide = (width < 1.0 || height < 1.0 || !docked || hidden || opacity <= 0.001f);
+    BOOL shouldHide = (width < 1.0 || height < 1.0 || !docked || hidden || opacity <= 0.001f || !bgVisible);
 
     if (!shouldHide &&
         (ov->flipped != flipped ||
@@ -888,9 +1288,68 @@ static void syncTopOverlayGeometry(CALayer *pill, CGRect bounds, CGPoint pos,
     origSetHidden(ov->overlay, @selector(setHidden:), shouldHide);
 }
 
+// The blend is applied to the group after both pill shapes have been drawn.
+// Keep the filter slot (including its name and animated inputs), but disable
+// the blur on a private copy. Never change a filter shared with other views.
+static void updateFloatingMergeBlur(CALayer *group, NSArray<CALayer *> *siblings, BOOL wasMergeGroup) {
+    if (!group) return;
+    BOOL merging = objc_getAssociatedObject(group, kMetaballContainerKey) != nil;
+    if (!merging && !wasMergeGroup) return;
+    NSArray *filters = group.filters;
+    NSUInteger pills = 0;
+    if (merging && squareTopCornersEnabled && floatingBubblesEnabled) {
+        for (CALayer *child in siblings) {
+            // Both shapes are present before the second one's bounds settle.
+            if (!isCenterHUDPillLayer(child)) continue;
+            if (++pills == 2) break;
+        }
+    }
+
+    NSMutableArray *updated = nil;
+    BOOL lookingForBlur = NO;
+    // Only the nearest blur feeding the threshold contributes to the merge.
+    for (NSUInteger index = filters.count; index > 0; --index) {
+        NSUInteger i = index - 1;
+        id<NICAFilter> current = filters[i];
+        if (isAlphaThreshold(current)) {
+            lookingForBlur = pills >= 2;
+            continue;
+        }
+        if (![current respondsToSelector:@selector(type)] ||
+            ![[current type] isEqualToString:@"gaussianBlur"]) continue;
+        BOOL mergeBlur = lookingForBlur;
+        lookingForBlur = NO;
+        id original = objc_getAssociatedObject(current, kOriginalMergeBlur);
+        id replacement = nil;
+        if (!mergeBlur) {
+            replacement = original;
+        } else if (!original && [current respondsToSelector:@selector(isEnabled)] && [current isEnabled] &&
+                   [current respondsToSelector:@selector(mutableCopyWithZone:)]) {
+            id<NICAFilter> copy = [(id)current mutableCopy];
+            if (copy == current || ![copy respondsToSelector:@selector(setEnabled:)]) continue;
+            [copy setEnabled:NO];
+            objc_setAssociatedObject(copy, kOriginalMergeBlur, current, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            replacement = copy;
+        }
+        if (replacement) {
+            if (!updated) updated = [filters mutableCopy];
+            updated[i] = replacement;
+        }
+    }
+    if (!updated) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    origSetFilters(group, @selector(setFilters:), updated);
+    [CATransaction commit];
+    if (pills >= 2 && !atomic_exchange(&loggedFloatingBlur, true))
+        os_log(cornerLog, "Floating bubbles: disabled shared merge blur on two HUD pills");
+}
+
 static void syncSiblingTopOverlays(CALayer *pill) {
     if (!pill || !isMetaballContainerLayer(pill.superlayer)) return;
     NSArray<CALayer *> *siblings = [pill.superlayer.sublayers copy];
+    // A child can disappear via removeFromSuperlayer without a setSublayers: call.
+    updateFloatingMergeBlur(pill.superlayer, siblings, NO);
     for (CALayer *sib in siblings) {
         if (sib == pill) continue;
         if (objc_getAssociatedObject(sib, kTopOverlayKey) != nil)
@@ -898,33 +1357,9 @@ static void syncSiblingTopOverlays(CALayer *pill) {
     }
 }
 
-static void syncTopOverlayForLayerWithSiblings(CALayer *pill, id updatedPM, id updatedVal, BOOL syncSiblings) {
-    if (!pill) return;
-    if (objc_getAssociatedObject(pill, kTopOverlayKey) != nil) {
-        CGRect effBounds = CGRectZero;
-        CGPoint effPos = CGPointZero;
-        float effOpacity = 0.0f;
-        CGFloat effCR = 0.0;
-        effectiveLayerGeometry(pill, updatedPM, updatedVal, &effBounds, &effPos, &effOpacity, &effCR);
-        CGFloat leftR = 0.0, rightR = 0.0;
-        computeEarRadiiForLayer(pill, effBounds, effPos, &leftR, &rightR);
-        syncTopOverlayGeometry(pill, effBounds, effPos, effOpacity, pill.hidden, effCR, leftR, rightR);
-    }
-    if (syncSiblings)
-        syncSiblingTopOverlays(pill);
-}
-
-static void syncTopOverlayForLayer(CALayer *pill) {
-    syncTopOverlayForLayerWithSiblings(pill, nil, nil, NO);
-}
-
-static void ensureAndSyncTopOverlayForLayer(CALayer *pill) {
-    if (!pill || !squareTopCornersEnabled) {
-        syncTopOverlayForLayerWithSiblings(pill, nil, nil, YES);
-        return;
-    }
-    if (!isEarHostPillLayer(pill))
-        return;
+static BOOL ensureTopOverlayAttachmentForLayer(CALayer *pill) {
+    if (!pill || !squareTopCornersEnabled || !isEarHostPillLayer(pill))
+        return NO;
 
     NITopOverlayAttachment *ov = objc_getAssociatedObject(pill, kTopOverlayKey);
     if (!ov) {
@@ -948,8 +1383,36 @@ static void ensureAndSyncTopOverlayForLayer(CALayer *pill) {
 
         objc_setAssociatedObject(pill, kTopOverlayKey, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    return (ov->overlay.superlayer != pill);
+}
 
-    BOOL newlyAttached = (ov->overlay.superlayer != pill);
+static void syncTopOverlayForLayerWithSiblings(CALayer *pill, id updatedPM, id updatedVal, BOOL syncSiblings) {
+    if (!pill) return;
+    if (objc_getAssociatedObject(pill, kTopOverlayKey) != nil) {
+        CGRect effBounds = CGRectZero;
+        CGPoint effPos = CGPointZero;
+        float effOpacity = 0.0f;
+        CGFloat effCR = 0.0;
+        effectiveLayerGeometry(pill, updatedPM, updatedVal, &effBounds, &effPos, &effOpacity, &effCR);
+        BOOL floatSec = shouldFloatSecondaryLayerWithUpdatedPM(pill, updatedPM, updatedVal);
+        BOOL bgVisible = isPillBackgroundVisible(pill, updatedPM, updatedVal);
+        CGFloat leftR = 0.0, rightR = 0.0;
+        computeEarRadiiForLayer(pill, effBounds, effPos, effCR, &leftR, &rightR);
+        syncTopOverlayGeometry(pill, effBounds, effPos, effOpacity, pill.hidden, bgVisible, effCR, leftR, rightR, floatSec);
+    }
+    if (syncSiblings)
+        syncSiblingTopOverlays(pill);
+}
+
+static void ensureAndSyncTopOverlayForLayer(CALayer *pill) {
+    if (!pill || !squareTopCornersEnabled || shouldFloatSecondaryLayer(pill)) {
+        syncTopOverlayForLayerWithSiblings(pill, nil, nil, YES);
+        return;
+    }
+    if (!isEarHostPillLayer(pill))
+        return;
+
+    BOOL newlyAttached = ensureTopOverlayAttachmentForLayer(pill);
     syncTopOverlayForLayerWithSiblings(pill, nil, nil, YES);
     if (newlyAttached && !atomic_load(&loggedOverlay) && !atomic_exchange(&loggedOverlay, true)) {
         os_log(cornerLog,
@@ -967,6 +1430,18 @@ static void ensureAndSyncTopOverlayForLayer(CALayer *pill) {
 
 static void applySquareTopCorners(CALayer *layer) {
     if (!squareTopCornersEnabled) return;
+    if (shouldFloatSecondaryLayer(layer)) {
+        trackLayer(layer);
+        if (isCenterHUDPillLayer(layer)) {
+            CACornerMask allCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
+                                      kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+            if (layer.maskedCorners != allCorners)
+                origSetMaskedCorners(layer, @selector(setMaskedCorners:), allCorners);
+        }
+        syncTopOverlayForLayerWithSiblings(layer, nil, nil, YES);
+        undockLayerIfNeeded(layer);
+        return;
+    }
     if (!isCenterHUDPillLayer(layer)) {
         if ([layer.delegate isKindOfClass:NSView.class] &&
             isCenterHUDEventRegionView((NSView *)layer.delegate)) {
@@ -1004,7 +1479,7 @@ static void niSetCornerRadius(CALayer *self, SEL cmd, CGFloat radius) {
 }
 
 static void niSetMaskedCorners(CALayer *self, SEL cmd, CACornerMask corners) {
-    if (squareTopCornersEnabled && isCenterHUDPillLayer(self)) {
+    if (squareTopCornersEnabled && isCenterHUDPillLayer(self) && !shouldFloatSecondaryLayer(self)) {
         trackLayer(self);
         BOOL contentsFlipped = NO;
         CACornerMask mask = bottomCornersForLayer(self, &contentsFlipped);
@@ -1024,8 +1499,9 @@ static void niSetMaskedCorners(CALayer *self, SEL cmd, CACornerMask corners) {
 }
 
 static void niSetMasksToBounds(CALayer *self, SEL cmd, BOOL flag) {
-    if (flag && squareTopCornersEnabled && configuredEarRadius > 0.0 &&
-        objc_getAssociatedObject(self, kTopOverlayKey) != nil && isEarHostPillLayer(self)) {
+    if (flag && squareTopCornersEnabled && earsEnabledForCurrentConfig() &&
+        objc_getAssociatedObject(self, kTopOverlayKey) != nil && isEarHostPillLayer(self) &&
+        !shouldFloatSecondaryLayer(self)) {
         NITopOverlayAttachment *ov = objc_getAssociatedObject(self, kTopOverlayKey);
         ov->clearedMasksToBounds = YES;
         origSetMasksToBounds(self, cmd, NO);
@@ -1042,6 +1518,13 @@ static void niSetHidden(CALayer *self, SEL cmd, BOOL hidden) {
 
 static void niSetOpacity(CALayer *self, SEL cmd, float opacity) {
     origSetOpacity(self, cmd, opacity);
+    if (objc_getAssociatedObject(self, kTopOverlayKey) != nil || isEarHostPillLayer(self))
+        syncTopOverlayForLayerWithSiblings(self, nil, nil, YES);
+}
+
+static void niSetBackgroundColor(CALayer *self, SEL cmd, CGColorRef color) {
+    objc_setAssociatedObject(self, kBgExplicitlySetKey, @YES, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    origSetBackgroundColor(self, cmd, color);
     if (objc_getAssociatedObject(self, kTopOverlayKey) != nil || isEarHostPillLayer(self))
         syncTopOverlayForLayerWithSiblings(self, nil, nil, YES);
 }
@@ -1080,6 +1563,7 @@ static void niInsertSublayerAbove(CALayer *self, SEL cmd, CALayer *sublayer, CAL
 
 static void niSetSublayers(CALayer *self, SEL cmd, NSArray<CALayer *> *sublayers) {
     origSetSublayers(self, cmd, sublayers);
+    updateFloatingMergeBlur(self, sublayers, NO);
     if (objc_getAssociatedObject(self, kTopOverlayKey) != nil)
         syncTopOverlayForLayerWithSiblings(self, nil, nil, YES);
     if (!sublayers || sublayers.count == 0) return;
@@ -1095,6 +1579,7 @@ static void niSetFilters(CALayer *self, SEL cmd, NSArray *filters) {
     objc_setAssociatedObject(self, kMetaballContainerKey,
                              isMetaball ? @YES : nil,
                              OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (isMetaball || wasMetaball) updateFloatingMergeBlur(self, self.sublayers, wasMetaball);
     if (isMetaball && !wasMetaball) {
         NSArray<CALayer *> *subs = [self.sublayers copy];
         for (CALayer *sub in subs) {
@@ -1108,14 +1593,36 @@ static void niViewSetFrame(NSView *self, SEL cmd, NSRect frame) {
     if (squareTopCornersEnabled && !inDockedViewFrameUpdate) {
         CALayer *layer = self.layer;
         CGFloat ext = topExtensionForLayer(layer);
+        BOOL floatSec = shouldFloatSecondaryView(self, frame);
         if (frame.size.width > 0.0 && frame.size.height > 0.0 &&
-            isDockableTopYForExt(frame.origin.y, ext) && isDockableCenterHUDView(self)) {
+            isDockableTopYForExt(frame.origin.y, ext) && isDockableCenterHUDView(self) &&
+            !floatSec) {
+            if (layer && isCenterHUDPillLayer(layer)) {
+                CACornerMask mask = bottomCornersForLayer(layer, NULL);
+                if (layer.maskedCorners != mask)
+                    origSetMaskedCorners(layer, @selector(setMaskedCorners:), mask);
+            }
             applyDockedViewFrame(self, layer, frame, ext);
             ensureAndSyncTopOverlayForLayer(layer);
             syncSiblingTopOverlays(layer);
             return;
         }
-        if (isViewAlreadyDocked(self) &&
+        if (floatSec && isDockableCenterHUDView(self)) {
+            if (isViewAlreadyDocked(self)) {
+                CGFloat prevShift = layer ? savedTopShift(layer) : 0.0;
+                if (prevShift > 0.0 && isDockedYForExt(frame.origin.y, ext)) {
+                    frame.origin.y = savedOrigY(layer);
+                    frame.size.height = fmax(0.0, frame.size.height - prevShift);
+                }
+                setViewDocked(self, NO);
+            }
+            if (layer) {
+                setSavedTopShift(layer, 0.0);
+                setSavedOrigY(layer, 0.0, NO);
+                restorePresentationModifiersForUndockSkipping(layer, nil);
+                restoreSecondaryCornerAndOverlayState(layer);
+            }
+        } else if (isViewAlreadyDocked(self) &&
             (frame.size.width <= 0.0 || frame.size.height <= 0.0 || !isDockedYForExt(frame.origin.y, ext))) {
             setViewDocked(self, NO);
             if (layer) {
@@ -1133,14 +1640,22 @@ static void niViewSetFrame(NSView *self, SEL cmd, NSRect frame) {
 
 static void niSetPosition(CALayer *self, SEL cmd, CGPoint pos) {
     if (squareTopCornersEnabled && !inDockedViewFrameUpdate && isDockableCenterHUDLayer(self) && self.anchorPoint.y == 0.0) {
+        CGRect targetBounds = CGRectZero;
+        targetLayerGeometry(self, nil, nil, &targetBounds, NULL);
+        BOOL floatSec = floatingBubblesEnabled && isSecondaryBubbleLayerWithGeom(self, pos.x, targetBounds.size.width);
         CGFloat ext = topExtensionForLayer(self);
         CGFloat prevShift = savedTopShift(self);
-        if (isDockableTopYForExt(pos.y, ext)) {
+        if (!floatSec && isDockableTopYForExt(pos.y, ext)) {
             if (self.bounds.size.width > 0.0 && self.bounds.size.height > 0.0) {
                 CGFloat origY = pos.y;
                 CGFloat shift = origY + ext;
                 pos.y = -ext;
                 trackLayer(self);
+                if (isCenterHUDPillLayer(self)) {
+                    CACornerMask mask = bottomCornersForLayer(self, NULL);
+                    if (self.maskedCorners != mask)
+                        origSetMaskedCorners(self, @selector(setMaskedCorners:), mask);
+                }
                 setSavedOrigY(self, origY, YES);
                 if (shift != prevShift) {
                     setSavedTopShift(self, shift);
@@ -1153,6 +1668,19 @@ static void niSetPosition(CALayer *self, SEL cmd, CGPoint pos) {
                 logDockOnce(class_getName(object_getClass(self)), self.name, origY, pos.y, self.bounds.size.height, ext);
                 return;
             }
+        } else if (floatSec) {
+            if (prevShift > 0.0) {
+                CGFloat origY = savedOrigY(self);
+                if (isDockedYForExt(pos.y, ext))
+                    pos.y = origY;
+                if ([self.delegate isKindOfClass:NSView.class])
+                    setViewDocked((NSView *)self.delegate, NO);
+                setSavedTopShift(self, 0.0);
+                setSavedOrigY(self, 0.0, NO);
+                adjustBoundsHeightByDelta(self, -prevShift);
+            }
+            restorePresentationModifiersForUndockSkipping(self, nil);
+            restoreSecondaryCornerAndOverlayState(self);
         } else if (prevShift > 0.0 && !isDockedYForExt(pos.y, ext)) {
             setSavedTopShift(self, 0.0);
             setSavedOrigY(self, 0.0, NO);
@@ -1169,17 +1697,52 @@ static void niSetPosition(CALayer *self, SEL cmd, CGPoint pos) {
 static void niSetBounds(CALayer *self, SEL cmd, CGRect bounds) {
     BOOL shouldDockAfter = NO;
     if (squareTopCornersEnabled && !inDockedViewFrameUpdate && isDockableCenterHUDLayer(self)) {
+        CGPoint targetPos = CGPointZero;
+        targetLayerGeometry(self, nil, nil, NULL, &targetPos);
+        BOOL floatSec = floatingBubblesEnabled && isSecondaryBubbleLayerWithGeom(self, targetPos.x, bounds.size.width);
         CGFloat shift = savedTopShift(self);
-        if (shift > 0.0 && bounds.size.width > 0.0 && bounds.size.height > 0.0) {
-            // Avoid double-adding if AppKit is syncing bounds directly from an already-docked NSView.
-            BOOL syncedFromDockedView = NO;
+        if (floatSec) {
+            if (shift > 0.0) {
+                CGFloat origY = savedOrigY(self);
+                CGFloat lastH = savedLastDockedHeight(self);
+                if (lastH > shift && fabs(bounds.size.height - lastH) < 0.05)
+                    bounds.size.height = fmax(0.0, bounds.size.height - shift);
+                setSavedTopShift(self, 0.0);
+                setSavedOrigY(self, 0.0, NO);
+                if ([self.delegate isKindOfClass:NSView.class])
+                    setViewDocked((NSView *)self.delegate, NO);
+                CGPoint p = self.position;
+                if (isDockedYForExt(p.y, topExtensionForLayer(self))) {
+                    p.y = origY;
+                    origSetPosition(self, @selector(setPosition:), p);
+                }
+            }
+            restorePresentationModifiersForUndockSkipping(self, nil);
+            restoreSecondaryCornerAndOverlayState(self);
+        } else if (shift > 0.0 && bounds.size.width > 0.0 && bounds.size.height > 0.0) {
+            // Avoid double-adding if AppKit is syncing from an already-docked NSView, if caller
+            // mutated width on an already-docked layer.bounds, or if MenuBarCore committed an
+            // already-shifted CAPresentationModifier bounds height back to the model layer.
+            BOOL alreadyDockedHeight = NO;
             if ([self.delegate isKindOfClass:NSView.class] && isViewAlreadyDocked((NSView *)self.delegate)) {
                 NSRect vf = ((NSView *)self.delegate).frame;
-                if (fabs(bounds.size.height - vf.size.height) < 0.01)
-                    syncedFromDockedView = YES;
+                if (fabs(bounds.size.height - vf.size.height) < 0.05)
+                    alreadyDockedHeight = YES;
             }
-            if (!syncedFromDockedView)
+            if (!alreadyDockedHeight) {
+                CGFloat lastH = savedLastDockedHeight(self);
+                if (lastH > shift && fabs(bounds.size.height - lastH) < 0.05 &&
+                    fabs(bounds.size.height - self.bounds.size.height) < 0.05) {
+                    alreadyDockedHeight = YES;
+                } else {
+                    NILayerPMState *st = pmStateForLayer(self, NO);
+                    if (st && st->hasRawHeight && fabs(bounds.size.height - (st->rawHeight + shift)) < 0.05)
+                        alreadyDockedHeight = YES;
+                }
+            }
+            if (!alreadyDockedHeight)
                 bounds.size.height += shift;
+            setSavedLastDockedHeight(self, bounds.size.height);
         } else if (shift > 0.0 && (bounds.size.width <= 0.0 || bounds.size.height <= 0.0)) {
             CGFloat origY = savedOrigY(self);
             setSavedTopShift(self, 0.0);
@@ -1202,7 +1765,12 @@ static void niSetBounds(CALayer *self, SEL cmd, CGRect bounds) {
     }
     origSetBounds(self, cmd, bounds);
     if (shouldDockAfter) {
-        dockLayerToTopIfNeeded(self);
+        if (isCenterHUDPillLayer(self)) {
+            CACornerMask mask = bottomCornersForLayer(self, NULL);
+            if (self.maskedCorners != mask)
+                origSetMaskedCorners(self, @selector(setMaskedCorners:), mask);
+        }
+        dockLayerModelDirectIfNeeded(self, YES);
         ensureAndSyncTopOverlayForLayer(self);
         syncSiblingTopOverlays(self);
     } else {
@@ -1386,6 +1954,156 @@ static void syncBoundsModifiersForLayer(CALayer *layer, NILayerPMState *state, C
     }
 }
 
+static void restorePresentationModifiersForUndockSkipping(CALayer *layer, id skipModifier) {
+    if (!layer || !origPMSetValue) return;
+    NILayerPMState *state = pmStateForLayer(layer, NO);
+    SEL modsSel = NSSelectorFromString(@"presentationModifiers");
+    NSArray *mods = nil;
+    if ([layer respondsToSelector:modsSel]) {
+        NSArray * (*getMods)(id, SEL) = (NSArray * (*)(id, SEL))[layer methodForSelector:modsSel];
+        mods = getMods ? [getMods(layer, modsSel) copy] : nil;
+    }
+
+    if (skipModifier) {
+        NIModifierBinding *skipBinding = objc_getAssociatedObject(skipModifier, kPMBindingKey);
+        if (skipBinding) skipBinding->adjusted = NO;
+    }
+
+    for (id modifier in mods) {
+        NIModifierBinding *binding = objc_getAssociatedObject(modifier, kPMBindingKey);
+        if (!binding || !binding->adjusted) continue;
+        if (modifier == skipModifier) {
+            binding->adjusted = NO;
+            continue;
+        }
+        id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+        if ([pm additive]) {
+            binding->adjusted = NO;
+            continue;
+        }
+        NSString *kp = [pm keyPath];
+        id curVal = [pm value];
+        id restored = nil;
+        if (state && ([kp isEqualToString:@"position"] || [kp isEqualToString:@"position.y"]) && state->hasRawPosY) {
+            restored = replacePosY(curVal, kp, state->rawPosY);
+        } else if (state && ([kp isEqualToString:@"bounds"] || [kp isEqualToString:@"bounds.size"] ||
+                    [kp isEqualToString:@"bounds.size.height"]) && state->hasRawHeight) {
+            restored = replaceBoundsHeight(curVal, kp, state->rawHeight);
+        }
+        binding->adjusted = NO;
+        if (restored) {
+            BOOL prev = inPMSetValue;
+            inPMSetValue = YES;
+            origPMSetValue(modifier, @selector(setValue:), restored);
+            inPMSetValue = prev;
+        }
+    }
+    if (state) {
+        state->hasRawPosY = NO;
+        state->hasRawHeight = NO;
+    }
+}
+
+static void restorePresentationModifiersForUndock(CALayer *layer) {
+    restorePresentationModifiersForUndockSkipping(layer, nil);
+}
+
+static void dockUnadjustedBoundsModifiersSkipping(CALayer *layer, id skipModifier, NILayerPMState *state, CGFloat effShift) {
+    if (!layer || !state || effShift <= 0.0 || !origPMSetValue) return;
+    SEL modsSel = NSSelectorFromString(@"presentationModifiers");
+    if (![layer respondsToSelector:modsSel]) return;
+    NSArray * (*getMods)(id, SEL) = (NSArray * (*)(id, SEL))[layer methodForSelector:modsSel];
+    NSArray *mods = getMods ? [getMods(layer, modsSel) copy] : nil;
+    for (id modifier in mods) {
+        if (modifier == skipModifier) continue;
+        id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+        if ([pm additive]) continue;
+        NSString *kp = [pm keyPath];
+        if (![kp isEqualToString:@"bounds"] &&
+            ![kp isEqualToString:@"bounds.size"] &&
+            ![kp isEqualToString:@"bounds.size.height"])
+            continue;
+        NIModifierBinding *binding = objc_getAssociatedObject(modifier, kPMBindingKey);
+        if (!binding) {
+            binding = [NIModifierBinding new];
+            binding->layer = layer;
+            binding->adjusted = NO;
+            objc_setAssociatedObject(modifier, kPMBindingKey, binding, OBJC_ASSOCIATION_RETAIN);
+        }
+        id curVal = [pm value];
+        CGFloat curH = 0.0;
+        if (!extractBoundsHeight(curVal, kp, &curH) || curH <= 0.0) continue;
+        CGFloat rawH = (binding->adjusted && state->hasRawHeight) ? state->rawHeight : curH;
+        state->hasRawHeight = YES;
+        state->rawHeight = rawH;
+        CGFloat targetH = rawH + effShift;
+        binding->adjusted = YES;
+        if (fabs(targetH - curH) > 0.0001) {
+            id adj = replaceBoundsHeight(curVal, kp, targetH);
+            if (adj) {
+                BOOL prev = inPMSetValue;
+                inPMSetValue = YES;
+                origPMSetValue(modifier, @selector(setValue:), adj);
+                inPMSetValue = prev;
+            }
+        }
+    }
+}
+
+static void promoteLayerToPrimaryDockingSkipping(CALayer *layer, id skipModifier, CGFloat ext) {
+    if (!layer || !squareTopCornersEnabled) return;
+    if (isCenterHUDPillLayer(layer)) {
+        CACornerMask mask = bottomCornersForLayer(layer, NULL);
+        if (layer.maskedCorners != mask)
+            origSetMaskedCorners(layer, @selector(setMaskedCorners:), mask);
+    }
+    if (savedTopShift(layer) <= 0.0)
+        dockLayerModelDirectIfNeeded(layer, NO);
+
+    if (!origPMSetValue) return;
+    SEL modsSel = NSSelectorFromString(@"presentationModifiers");
+    if (![layer respondsToSelector:modsSel]) return;
+    NSArray * (*getMods)(id, SEL) = (NSArray * (*)(id, SEL))[layer methodForSelector:modsSel];
+    NSArray *mods = getMods ? [getMods(layer, modsSel) copy] : nil;
+    if (!mods || mods.count == 0) return;
+
+    NILayerPMState *state = pmStateForLayer(layer, YES);
+    for (id modifier in mods) {
+        if (modifier == skipModifier) continue;
+        id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+        if ([pm additive]) continue;
+        NSString *kp = [pm keyPath];
+        if (![kp isEqualToString:@"position"] && ![kp isEqualToString:@"position.y"]) continue;
+        NIModifierBinding *binding = objc_getAssociatedObject(modifier, kPMBindingKey);
+        if (!binding) {
+            binding = [NIModifierBinding new];
+            binding->layer = layer;
+            binding->adjusted = NO;
+            objc_setAssociatedObject(modifier, kPMBindingKey, binding, OBJC_ASSOCIATION_RETAIN);
+        }
+        if (binding->adjusted && state->hasRawPosY) continue;
+        id curVal = [pm value];
+        CGFloat curY = 0.0;
+        if (!extractPosY(curVal, kp, &curY) || !isDockableTopYForExt(curY, ext)) continue;
+        state->hasRawPosY = YES;
+        state->rawPosY = curY;
+        binding->adjusted = YES;
+        if (fabs(curY - (-ext)) > 0.0001) {
+            id adj = replacePosY(curVal, kp, -ext);
+            if (adj) {
+                BOOL prev = inPMSetValue;
+                inPMSetValue = YES;
+                origPMSetValue(modifier, @selector(setValue:), adj);
+                inPMSetValue = prev;
+            }
+        }
+    }
+
+    CGFloat effShift = state->hasRawPosY ? (state->rawPosY + ext) : savedTopShift(layer);
+    if (effShift > 0.0)
+        dockUnadjustedBoundsModifiersSkipping(layer, skipModifier, state, effShift);
+}
+
 static void syncAttachedPresentationModifiersForDocking(CALayer *layer, CGFloat newShift, CGFloat prevShift, CGFloat newExt) {
     if (!layer || newShift <= 0.0 || !origPMSetValue) return;
     SEL modsSel = NSSelectorFromString(@"presentationModifiers");
@@ -1476,9 +2194,17 @@ static void syncAttachedPresentationModifiersForDocking(CALayer *layer, CGFloat 
 
         CGFloat targetH = curH;
         if (!binding->adjusted) {
-            state->hasRawHeight = YES;
-            state->rawHeight = curH;
-            targetH = curH + effShift;
+            CGFloat lastH = savedLastDockedHeight(layer);
+            if (prevShift > 0.0 && lastH > prevShift && fabs(curH - lastH) < 0.05) {
+                // Modifier was initialized from already-docked layer bounds.
+                state->hasRawHeight = YES;
+                state->rawHeight = fmax(0.0, curH - prevShift);
+                targetH = state->rawHeight + effShift;
+            } else {
+                state->hasRawHeight = YES;
+                state->rawHeight = curH;
+                targetH = curH + effShift;
+            }
         } else if (state->hasRawHeight) {
             targetH = state->rawHeight + effShift;
         } else if (delta != 0.0) {
@@ -1504,19 +2230,44 @@ static void syncAttachedPresentationModifiersForDocking(CALayer *layer, CGFloat 
 }
 
 static id processPresentationModifierValue(CALayer *layer, id modifier, NIModifierBinding *binding,
-                                           id val, BOOL *outChanged, BOOL *outZeroVel) {
+                                           id val, BOOL isInitialAttach, BOOL *outChanged, BOOL *outZeroVel) {
     if (outChanged) *outChanged = NO;
     if (outZeroVel) *outZeroVel = NO;
     if (!layer || !modifier || !binding || !val) return val;
-    if (!isDockableCenterHUDLayer(layer) || layer.anchorPoint.y != 0.0) return val;
 
     id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
     NSString *kp = [pm keyPath];
     BOOL additive = [pm additive];
+
+    // If MenuBarCore animates cornerRadius on a foreground HUD layer whose model cornerRadius is 0,
+    // recognize it as a Center HUD pill so its top corners square cleanly when docked.
+    if (!additive && [kp isEqualToString:@"cornerRadius"] && [val isKindOfClass:[NSNumber class]] &&
+        [(NSNumber *)val doubleValue] > 0.0 && isPotentialCenterHUDModifierLayer(layer)) {
+        if (objc_getAssociatedObject(layer, kHasAnimatedCornerRadiusKey) == nil) {
+            objc_setAssociatedObject(layer, kHasAnimatedCornerRadiusKey, @YES, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            applySquareTopCorners(layer);
+        }
+    }
+
+    if (!isDockableCenterHUDLayer(layer) || layer.anchorPoint.y != 0.0) return val;
+
+    // Classify secondary bubble using live target geometry across all attached PMs + incoming value.
+    BOOL wasSecondary = (objc_getAssociatedObject(layer, kSecondaryBubbleKey) != nil);
+    if (shouldFloatSecondaryLayerWithUpdatedPM(layer, modifier, val)) {
+        floatSecondaryLayerIfNeeded(layer, modifier);
+        return val;
+    }
+
     CGFloat ext = topExtensionForLayer(layer);
+    NILayerPMState *state = pmStateForLayer(layer, YES);
+    BOOL needsPrimaryPromotion = wasSecondary ||
+        (savedTopShift(layer) <= 0.0 && !state->hasRawPosY) ||
+        (isCenterHUDPillLayer(layer) && layer.maskedCorners != bottomCornersForLayer(layer, NULL));
+    if (needsPrimaryPromotion)
+        promoteLayerToPrimaryDockingSkipping(layer, modifier, ext);
+
     CGFloat modelShift = savedTopShift(layer);
     BOOL isMetaballChild = (ext >= kMetaballTopBleed - 0.5);
-    NILayerPMState *state = pmStateForLayer(layer, YES);
 
     if (additive) {
         CGFloat effShift = (modelShift > 0.0) ? modelShift : (state->hasRawPosY ? (state->rawPosY + ext) : 0.0);
@@ -1537,15 +2288,19 @@ static id processPresentationModifierValue(CALayer *layer, id modifier, NIModifi
         CGFloat rawY = 0.0;
         if (!extractPosY(val, kp, &rawY)) return val;
 
-        BOOL canDockPos = (modelShift > 0.0) || isMetaballChild;
+        BOOL canDockPos = (modelShift > 0.0) || isMetaballChild || isDockableCenterHUDLayer(layer);
         if (canDockPos && isDockableTopYForExt(rawY, ext)) {
             BOOL rawYChanged = (!state->hasRawPosY || fabs(state->rawPosY - rawY) > 0.0001);
             state->hasRawPosY = YES;
             state->rawPosY = rawY;
             binding->adjusted = YES;
             CGFloat effShift = rawY + ext;
-            if (rawYChanged && state->hasRawHeight)
-                syncBoundsModifiersForLayer(layer, state, effShift, YES);
+            if (rawYChanged) {
+                if (state->hasRawHeight)
+                    syncBoundsModifiersForLayer(layer, state, effShift, YES);
+                else
+                    dockUnadjustedBoundsModifiersSkipping(layer, modifier, state, effShift);
+            }
             if (fabs(rawY - (-ext)) > 0.0001) {
                 id adj = replacePosY(val, kp, -ext);
                 if (adj) {
@@ -1578,6 +2333,27 @@ static id processPresentationModifierValue(CALayer *layer, id modifier, NIModifi
             binding->adjusted = NO;
             return val;
         }
+        // Guard against double-shifting when a newly attached bounds modifier is initialized
+        // from an already-docked layer.bounds height.
+        CGFloat lastH = savedLastDockedHeight(layer);
+        if (isInitialAttach && modelShift > 0.0 && lastH > modelShift &&
+            fabs(rawH - lastH) < 0.05 && fabs(rawH - layer.bounds.size.height) < 0.05) {
+            rawH = fmax(0.0, rawH - modelShift);
+            state->hasRawHeight = YES;
+            state->rawHeight = rawH;
+            binding->adjusted = YES;
+            CGFloat effShift = state->hasRawPosY ? (state->rawPosY + ext) : modelShift;
+            CGFloat targetH = rawH + effShift;
+            if (fabs(targetH - (rawH + modelShift)) > 0.0001) {
+                id adj = replaceBoundsHeight(val, kp, targetH);
+                if (adj) {
+                    if (outChanged) *outChanged = YES;
+                    return adj;
+                }
+            }
+            return val;
+        }
+
         state->hasRawHeight = YES;
         state->rawHeight = rawH;
 
@@ -1624,28 +2400,41 @@ static BOOL isTrackedGeometryKeyPath(NSString *kp) {
 
 static BOOL isOverlaySyncKeyPath(NSString *kp) {
     return kp && ([kp hasPrefix:@"bounds"] || [kp hasPrefix:@"position"] ||
-                  [kp isEqualToString:@"opacity"] || [kp isEqualToString:@"cornerRadius"]);
+                  [kp isEqualToString:@"opacity"] || [kp isEqualToString:@"cornerRadius"] ||
+                  [kp isEqualToString:@"backgroundColor"]);
 }
 
 static void niAddPresentationModifier(CALayer *self, SEL cmd, id modifier) {
     BOOL shouldSyncOverlay = NO;
+    BOOL ensureOverlayAfter = NO;
     if (squareTopCornersEnabled && modifier && isPotentialCenterHUDModifierLayer(self)) {
-        if (isDockableCenterHUDLayer(self)) {
-            if (savedTopShift(self) <= 0.0)
-                dockLayerToTopIfNeeded(self);
-            ensureAndSyncTopOverlayForLayer(self);
+        id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+        NSString *kp = [pm keyPath];
+        id curVal = [pm value];
+        BOOL dockable = isDockableCenterHUDLayer(self);
+        BOOL floatSec = dockable && shouldFloatSecondaryLayerWithUpdatedPM(self, modifier, curVal);
+        if (dockable) {
+            if (floatSec) {
+                floatSecondaryLayerIfNeeded(self, modifier);
+            } else {
+                if (isCenterHUDPillLayer(self)) {
+                    CACornerMask mask = bottomCornersForLayer(self, NULL);
+                    if (self.maskedCorners != mask)
+                        origSetMaskedCorners(self, @selector(setMaskedCorners:), mask);
+                }
+                if (savedTopShift(self) <= 0.0)
+                    dockLayerModelDirectIfNeeded(self, YES);
+                ensureOverlayAfter = YES;
+            }
         }
         NIModifierBinding *binding = [NIModifierBinding new];
         binding->layer = self;
         binding->adjusted = NO;
         objc_setAssociatedObject(modifier, kPMBindingKey, binding, OBJC_ASSOCIATION_RETAIN);
 
-        id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
-        NSString *kp = [pm keyPath];
-        id curVal = [pm value];
         BOOL changed = NO;
         BOOL zeroVel = NO;
-        id adj = processPresentationModifierValue(self, modifier, binding, curVal, &changed, &zeroVel);
+        id adj = processPresentationModifierValue(self, modifier, binding, curVal, YES, &changed, &zeroVel);
         (void)zeroVel;
         if (isTrackedGeometryKeyPath(kp) && isDockableCenterHUDLayer(self) &&
             !atomic_load(&loggedPM) && !atomic_exchange(&loggedPM, true)) {
@@ -1663,7 +2452,9 @@ static void niAddPresentationModifier(CALayer *self, SEL cmd, id modifier) {
         shouldSyncOverlay = isOverlaySyncKeyPath(kp);
     }
     origAddPresentationModifier(self, cmd, modifier);
-    if (shouldSyncOverlay)
+    if (ensureOverlayAfter && !shouldFloatSecondaryLayer(self))
+        ensureTopOverlayAttachmentForLayer(self);
+    if (shouldSyncOverlay || ensureOverlayAfter)
         syncTopOverlayForLayerWithSiblings(self, nil, nil, YES);
 }
 
@@ -1718,7 +2509,7 @@ static void niPMSetValue(id self, SEL cmd, id val) {
             kp = [pm keyPath];
             BOOL changed = NO;
             BOOL zeroVel = NO;
-            id adj = processPresentationModifierValue(layer, self, binding, val, &changed, &zeroVel);
+            id adj = processPresentationModifierValue(layer, self, binding, val, NO, &changed, &zeroVel);
             (void)zeroVel;
             if (changed) val = adj;
         }
@@ -1727,8 +2518,11 @@ static void niPMSetValue(id self, SEL cmd, id val) {
     inPMSetValue = YES;
     origPMSetValue(self, cmd, val);
     inPMSetValue = prev;
-    if (binding && binding->layer && isOverlaySyncKeyPath(kp))
+    if (binding && binding->layer && isOverlaySyncKeyPath(kp)) {
+        if (!shouldFloatSecondaryLayerWithUpdatedPM(binding->layer, self, val))
+            ensureTopOverlayAttachmentForLayer(binding->layer);
         syncTopOverlayForLayerWithSiblings(binding->layer, self, val, YES);
+    }
 }
 
 static void niPMSetValueVelocity(id self, SEL cmd, id val, id vel) {
@@ -1742,7 +2536,7 @@ static void niPMSetValueVelocity(id self, SEL cmd, id val, id vel) {
             kp = [pm keyPath];
             BOOL changed = NO;
             BOOL zeroVel = NO;
-            id adj = processPresentationModifierValue(layer, self, binding, val, &changed, &zeroVel);
+            id adj = processPresentationModifierValue(layer, self, binding, val, NO, &changed, &zeroVel);
             if (changed) val = adj;
             if (zeroVel) vel = zeroVerticalVelocityIfNeeded(vel, kp);
         }
@@ -1751,8 +2545,11 @@ static void niPMSetValueVelocity(id self, SEL cmd, id val, id vel) {
     inPMSetValue = YES;
     origPMSetValueVelocity(self, cmd, val, vel);
     inPMSetValue = prev;
-    if (binding && binding->layer && isOverlaySyncKeyPath(kp))
+    if (binding && binding->layer && isOverlaySyncKeyPath(kp)) {
+        if (!shouldFloatSecondaryLayerWithUpdatedPM(binding->layer, self, val))
+            ensureTopOverlayAttachmentForLayer(binding->layer);
         syncTopOverlayForLayerWithSiblings(binding->layer, self, val, YES);
+    }
 }
 
 static CAAnimation *adjustedAnimationIfNeeded(CAAnimation *anim, CGFloat shift, CGFloat ext, BOOL *outChanged) {
@@ -1795,10 +2592,46 @@ static CAAnimation *adjustedAnimationIfNeeded(CAAnimation *anim, CGFloat shift, 
     return anim;
 }
 
-static BOOL isBoundsWidthKeyPath(NSString *kp) {
+static BOOL isOverlayMirrorKeyPath(NSString *kp) {
     return kp && ([kp isEqualToString:@"bounds"] ||
                   [kp isEqualToString:@"bounds.size"] ||
-                  [kp isEqualToString:@"bounds.size.width"]);
+                  [kp isEqualToString:@"bounds.size.width"] ||
+                  [kp isEqualToString:@"bounds.size.height"] ||
+                  [kp isEqualToString:@"cornerRadius"]);
+}
+
+static void addMirroredOverlayPathAnimation(CALayer *pill, NITopOverlayAttachment *ov,
+                                            CABasicAnimation *templateAnim, NSString *key,
+                                            CGRect fromBounds, CGFloat fromCR,
+                                            CGRect toBounds, CGFloat toCR) {
+    if (fromBounds.size.width < 0.0) fromBounds.size.width = 0.0;
+    if (fromBounds.size.height < 0.0) fromBounds.size.height = 0.0;
+    if (toBounds.size.width < 0.0) toBounds.size.width = 0.0;
+    if (toBounds.size.height < 0.0) toBounds.size.height = 0.0;
+    if (fromCR < 0.0) fromCR = 0.0;
+    if (toCR < 0.0) toCR = 0.0;
+
+    BOOL flipped = isLayerFlipped(pill);
+    CGFloat fromScreenTopY = flipped ? fmax(0.0, -pill.position.y) : fromBounds.size.height;
+    CGFloat toScreenTopY = flipped ? fmax(0.0, -pill.position.y) : toBounds.size.height;
+    CGFloat fromLeftR = 0.0, fromRightR = 0.0;
+    CGFloat toLeftR = 0.0, toRightR = 0.0;
+    computeEarRadiiForLayer(pill, fromBounds, pill.position, fromCR, &fromLeftR, &fromRightR);
+    computeEarRadiiForLayer(pill, toBounds, pill.position, toCR, &toLeftR, &toRightR);
+
+    CGPathRef fromPath = createUnifiedTopOverlayPath(fromBounds.size.width, fromBounds.size.height, fromCR, fromLeftR, fromRightR, fromScreenTopY, flipped);
+    CGPathRef toPath = createUnifiedTopOverlayPath(toBounds.size.width, toBounds.size.height, toCR, toLeftR, toRightR, toScreenTopY, flipped);
+    if (fromPath && toPath) {
+        CABasicAnimation *pathAnim = [templateAnim copy];
+        pathAnim.keyPath = @"path";
+        pathAnim.additive = NO;
+        pathAnim.fromValue = (__bridge id)fromPath;
+        pathAnim.toValue = (__bridge id)toPath;
+        pathAnim.byValue = nil;
+        origAddAnimation(ov->overlay, @selector(addAnimation:forKey:), pathAnim, key);
+    }
+    if (fromPath) CGPathRelease(fromPath);
+    if (toPath) CGPathRelease(toPath);
 }
 
 static void mirrorTopOverlayAnimation(CALayer *pill, CAAnimation *anim, NSString *key) {
@@ -1807,50 +2640,51 @@ static void mirrorTopOverlayAnimation(CALayer *pill, CAAnimation *anim, NSString
     if ([anim isKindOfClass:[CABasicAnimation class]]) {
         CABasicAnimation *basic = (CABasicAnimation *)anim;
         NSString *kp = basic.keyPath;
-        if (!isBoundsWidthKeyPath(kp)) return;
+        if (!isOverlayMirrorKeyPath(kp)) return;
 
         CGRect fromBounds = pill.bounds;
         CGRect toBounds = pill.bounds;
+        CGFloat fromCR = pill.cornerRadius;
+        CGFloat toCR = pill.cornerRadius;
         CGPoint dummyPos = pill.position;
         float dummyOp = pill.opacity;
         BOOL hasFrom = NO, hasTo = NO;
         if (basic.fromValue)
-            hasFrom = applyModifierValueToGeometry(kp, basic.fromValue, basic.isAdditive, &fromBounds, &dummyPos, &dummyOp, NULL);
+            hasFrom = applyModifierValueToGeometry(kp, basic.fromValue, basic.isAdditive, &fromBounds, &dummyPos, &dummyOp, &fromCR);
         if (basic.toValue)
-            hasTo = applyModifierValueToGeometry(kp, basic.toValue, basic.isAdditive, &toBounds, &dummyPos, &dummyOp, NULL);
+            hasTo = applyModifierValueToGeometry(kp, basic.toValue, basic.isAdditive, &toBounds, &dummyPos, &dummyOp, &toCR);
         if (!hasFrom && !hasTo) return;
-        if (fromBounds.size.width < 0.0) fromBounds.size.width = 0.0;
-        if (fromBounds.size.height < 0.0) fromBounds.size.height = 0.0;
-        if (toBounds.size.width < 0.0) toBounds.size.width = 0.0;
-        if (toBounds.size.height < 0.0) toBounds.size.height = 0.0;
-
-        BOOL flipped = isLayerFlipped(pill);
-        CGFloat screenTopY = flipped ? fmax(0.0, -pill.position.y) : toBounds.size.height;
-        CGFloat cr = pill.cornerRadius;
-        CGFloat leftR = 0.0, rightR = 0.0;
-        computeEarRadiiForLayer(pill, toBounds, pill.position, &leftR, &rightR);
-        CGPathRef fromPath = createUnifiedTopOverlayPath(fromBounds.size.width, fromBounds.size.height, cr, leftR, rightR, screenTopY, flipped);
-        CGPathRef toPath = createUnifiedTopOverlayPath(toBounds.size.width, toBounds.size.height, cr, leftR, rightR, screenTopY, flipped);
-        if (fromPath && toPath) {
-            CABasicAnimation *pathAnim = [basic copy];
-            pathAnim.keyPath = @"path";
-            pathAnim.additive = NO;
-            pathAnim.fromValue = (__bridge id)fromPath;
-            pathAnim.toValue = (__bridge id)toPath;
-            pathAnim.byValue = nil;
-            origAddAnimation(ov->overlay, @selector(addAnimation:forKey:), pathAnim, key);
-        }
-        if (fromPath) CGPathRelease(fromPath);
-        if (toPath) CGPathRelease(toPath);
+        addMirroredOverlayPathAnimation(pill, ov, basic, key, fromBounds, fromCR, toBounds, toCR);
     } else if ([anim isKindOfClass:[CAAnimationGroup class]]) {
         CAAnimationGroup *group = (CAAnimationGroup *)anim;
-        for (CAAnimation *child in group.animations)
-            mirrorTopOverlayAnimation(pill, child, key);
+        CGRect fromBounds = pill.bounds;
+        CGRect toBounds = pill.bounds;
+        CGFloat fromCR = pill.cornerRadius;
+        CGFloat toCR = pill.cornerRadius;
+        CGPoint dummyPos = pill.position;
+        float dummyOp = pill.opacity;
+        CABasicAnimation *templateAnim = nil;
+        BOOL anyMatched = NO;
+        for (CAAnimation *child in group.animations) {
+            if (![child isKindOfClass:[CABasicAnimation class]]) continue;
+            CABasicAnimation *basic = (CABasicAnimation *)child;
+            NSString *kp = basic.keyPath;
+            if (!isOverlayMirrorKeyPath(kp)) continue;
+            BOOL matchedFrom = basic.fromValue && applyModifierValueToGeometry(kp, basic.fromValue, basic.isAdditive, &fromBounds, &dummyPos, &dummyOp, &fromCR);
+            BOOL matchedTo = basic.toValue && applyModifierValueToGeometry(kp, basic.toValue, basic.isAdditive, &toBounds, &dummyPos, &dummyOp, &toCR);
+            if (matchedFrom || matchedTo) {
+                anyMatched = YES;
+                if (!templateAnim) templateAnim = basic;
+            }
+        }
+        if (anyMatched && templateAnim) {
+            addMirroredOverlayPathAnimation(pill, ov, templateAnim, key, fromBounds, fromCR, toBounds, toCR);
+        }
     }
 }
 
 static void niAddAnimation(CALayer *self, SEL cmd, CAAnimation *anim, NSString *key) {
-    if (squareTopCornersEnabled && anim && isDockableCenterHUDLayer(self) && self.anchorPoint.y == 0.0) {
+    if (squareTopCornersEnabled && anim && isDockableCenterHUDLayer(self) && !shouldFloatSecondaryLayer(self) && self.anchorPoint.y == 0.0) {
         if (savedTopShift(self) <= 0.0)
             dockLayerToTopIfNeeded(self);
         ensureAndSyncTopOverlayForLayer(self);
@@ -1894,7 +2728,7 @@ static void niWinSetFrameDisplayAnimate(NSWindow *self, SEL cmd, NSRect frameRec
 
 static void refreshLayerForCurrentConfig(CALayer *layer) {
     if (!layer) return;
-    if (squareTopCornersEnabled) {
+    if (squareTopCornersEnabled && !shouldFloatSecondaryLayer(layer)) {
         applySquareTopCorners(layer);
     } else {
         if (isCenterHUDPillLayer(layer)) {
@@ -1903,7 +2737,7 @@ static void refreshLayerForCurrentConfig(CALayer *layer) {
             if (layer.maskedCorners != allCorners)
                 origSetMaskedCorners(layer, @selector(setMaskedCorners:), allCorners);
         }
-        syncTopOverlayForLayer(layer);
+        syncTopOverlayForLayerWithSiblings(layer, nil, nil, YES);
         undockLayerIfNeeded(layer);
     }
 }
@@ -1947,6 +2781,8 @@ void NIUpdateCornerConfig(NIConfig config, os_log_t log) {
     }
 
     squareTopCornersEnabled = effectiveSquare;
+    floatingBubblesEnabled = config.floatingBubbles;
+    matchCornerRadiusEnabled = config.matchCornerRadius;
     configuredEarRadius = newEarRadius;
 
     [CATransaction begin];
@@ -1975,8 +2811,8 @@ void NIUpdateCornerConfig(NIConfig config, os_log_t log) {
     }
 
     [CATransaction commit];
-    os_log(log, "Live-reloaded corner config: enabled=%d squareTopCorners=%d earRadius=%.1f pt (refreshed %lu layers)",
-           config.enabled, squareTopCornersEnabled, configuredEarRadius, (unsigned long)visited.count);
+    os_log(log, "Live-reloaded corner config: enabled=%d squareTopCorners=%d floatingBubbles=%d matchCornerRadius=%d earRadius=%.1f pt (refreshed %lu layers)",
+           config.enabled, squareTopCornersEnabled, floatingBubblesEnabled, matchCornerRadiusEnabled, configuredEarRadius, (unsigned long)visited.count);
 }
 
 static BOOL checkSignature(Method m, const char *expected) {
@@ -1998,6 +2834,7 @@ BOOL NIInstallCornerHooks(NIConfig config, os_log_t log) {
     Method mMasksToBounds = class_getInstanceMethod(layerCls, @selector(setMasksToBounds:));
     Method mHidden = class_getInstanceMethod(layerCls, @selector(setHidden:));
     Method mOpacity = class_getInstanceMethod(layerCls, @selector(setOpacity:));
+    Method mBgColor = class_getInstanceMethod(layerCls, @selector(setBackgroundColor:));
     Method mAdd = class_getInstanceMethod(layerCls, @selector(addSublayer:));
     Method mInsIdx = class_getInstanceMethod(layerCls, @selector(insertSublayer:atIndex:));
     Method mInsBelow = class_getInstanceMethod(layerCls, @selector(insertSublayer:below:));
@@ -2018,6 +2855,7 @@ BOOL NIInstallCornerHooks(NIConfig config, os_log_t log) {
         !checkSignature(mMasksToBounds, "v20@0:8B16") ||
         !checkSignature(mHidden, "v20@0:8B16") ||
         !checkSignature(mOpacity, "v20@0:8f16") ||
+        !checkSignature(mBgColor, "v24@0:8^{CGColor=}16") ||
         !checkSignature(mAdd, "v24@0:8@16") ||
         !checkSignature(mInsIdx, "v28@0:8@16I24") ||
         !checkSignature(mInsBelow, "v32@0:8@16@24") ||
@@ -2037,6 +2875,8 @@ BOOL NIInstallCornerHooks(NIConfig config, os_log_t log) {
 
     cornerLog = log;
     squareTopCornersEnabled = config.squareTopCorners;
+    floatingBubblesEnabled = config.floatingBubbles;
+    matchCornerRadiusEnabled = config.matchCornerRadius;
     configuredEarRadius = (config.earRadius > 0.0) ? config.earRadius : 0.0;
     trackedLayers = [NSHashTable weakObjectsHashTable];
     trackedWindows = [NSHashTable weakObjectsHashTable];
@@ -2047,6 +2887,7 @@ BOOL NIInstallCornerHooks(NIConfig config, os_log_t log) {
     origSetMasksToBounds = (SetMasksToBoundsIMP)method_getImplementation(mMasksToBounds);
     origSetHidden = (SetHiddenIMP)method_getImplementation(mHidden);
     origSetOpacity = (SetOpacityIMP)method_getImplementation(mOpacity);
+    origSetBackgroundColor = (SetBackgroundColorIMP)method_getImplementation(mBgColor);
     origAddSublayer = (AddSublayerIMP)method_getImplementation(mAdd);
     origInsertSublayerAtIndex = (InsertSublayerAtIndexIMP)method_getImplementation(mInsIdx);
     origInsertSublayerBelow = (InsertSublayerRelativeIMP)method_getImplementation(mInsBelow);
@@ -2067,6 +2908,7 @@ BOOL NIInstallCornerHooks(NIConfig config, os_log_t log) {
     method_setImplementation(mMasksToBounds, (IMP)niSetMasksToBounds);
     method_setImplementation(mHidden, (IMP)niSetHidden);
     method_setImplementation(mOpacity, (IMP)niSetOpacity);
+    method_setImplementation(mBgColor, (IMP)niSetBackgroundColor);
     method_setImplementation(mAdd, (IMP)niAddSublayer);
     method_setImplementation(mInsIdx, (IMP)niInsertSublayerAtIndex);
     method_setImplementation(mInsBelow, (IMP)niInsertSublayerBelow);
@@ -2104,7 +2946,7 @@ BOOL NIInstallCornerHooks(NIConfig config, os_log_t log) {
     }
 
     atomic_store(&installed, true);
-    os_log(log, "Installed CALayer/NSView/NSWindow squareTopCorners + top-dock + unified overlay hooks (windowExt=+%.1f pt, metaballBleed=+%.1f pt, earRadius=%.1f pt, pmHook=%d)",
-           kWindowTopExtension, kMetaballTopBleed, configuredEarRadius, pmHooked);
+    os_log(log, "Installed CALayer/NSView/NSWindow squareTopCorners + top-dock + unified overlay hooks (windowExt=+%.1f pt, metaballBleed=+%.1f pt, matchCornerRadius=%d, earRadius=%.1f pt, floatingBubbles=%d, pmHook=%d)",
+           kWindowTopExtension, kMetaballTopBleed, matchCornerRadiusEnabled, configuredEarRadius, floatingBubblesEnabled, pmHooked);
     return YES;
 }

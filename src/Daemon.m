@@ -20,6 +20,8 @@ extern char **environ;
 
 static const char *kMenuBarAgentPath =
     "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent";
+static const char *kSiriAIPath =
+    "/System/Applications/Siri AI.app/Contents/MacOS/Siri AI";
 static NSString *const kSupportDir = @"/Library/Application Support/LarpNotch";
 static NSString *const kInstalledDylibPath = @"/Library/Application Support/LarpNotch/LarpNotch.dylib";
 static NSString *const kInstalledConfigPath = @"/Library/Application Support/LarpNotch/config.json";
@@ -28,22 +30,29 @@ static NSString *const kSandboxMirrorPath = @"/tmp/larpnotch.json";
 static const char *kNotifyReload = "com.local.larpnotch.reload";
 static const char *kNotifyRestart = "com.local.larpnotch.restart";
 static const char *kNotifyMenuBarPID = "com.local.larpnotch.menubaragent.pid";
+static const char *kNotifySiriPID = "com.local.larpnotch.siriai.pid";
 static const char *kNotifyDaemonPID = "com.local.larpnotch.daemon.pid";
 
 static os_log_t daemonLog;
 static dispatch_queue_t workQueue;
 static int menuBarPIDToken = NOTIFY_TOKEN_INVALID;
+static int siriPIDToken = NOTIFY_TOKEN_INVALID;
 static int daemonPIDToken = NOTIFY_TOKEN_INVALID;
 
 // State tracking (accessed only on workQueue)
 static BOOL hasLastEnabled = NO;
 static BOOL lastEnabled = YES;
 static uint64_t lastActionNs = 0;
+static uint64_t siriLastActionNs = 0;
 
 // Crash-loop guard: at most 4 auto-injections within 30 seconds, else pause 60 seconds.
 static uint64_t injectTimestampsNs[4] = {0, 0, 0, 0};
 static size_t injectStampCount = 0;
 static uint64_t backoffUntilNs = 0;
+
+static uint64_t siriInjectTimestampsNs[4] = {0, 0, 0, 0};
+static size_t siriInjectStampCount = 0;
+static uint64_t siriBackoffUntilNs = 0;
 
 static uint64_t monotonicNowNs(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -54,7 +63,7 @@ static BOOL isBooleanNumber(id value) {
            CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
 }
 
-static BOOL findMenuBarAgent(pid_t *outPID, uid_t *outUID, gid_t *outGID) {
+static BOOL findProcessByPath(const char *targetPath, pid_t *outPID, uid_t *outUID, gid_t *outGID) {
     int needed = proc_listallpids(NULL, 0);
     if (needed <= 0) return NO;
 
@@ -70,7 +79,7 @@ static BOOL findMenuBarAgent(pid_t *outPID, uid_t *outUID, gid_t *outGID) {
         pid_t pid = pids[i];
         if (pid <= 0) continue;
         if (proc_pidpath(pid, pathBuf, sizeof(pathBuf)) <= 0) continue;
-        if (strcmp(pathBuf, kMenuBarAgentPath) != 0) continue;
+        if (strcmp(pathBuf, targetPath) != 0) continue;
 
         struct proc_bsdinfo bsdInfo;
         if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, sizeof(bsdInfo)) == (int)sizeof(bsdInfo)) {
@@ -84,6 +93,14 @@ static BOOL findMenuBarAgent(pid_t *outPID, uid_t *outUID, gid_t *outGID) {
 
     free(pids);
     return found;
+}
+
+static BOOL findMenuBarAgent(pid_t *outPID, uid_t *outUID, gid_t *outGID) {
+    return findProcessByPath(kMenuBarAgentPath, outPID, outUID, outGID);
+}
+
+static BOOL findSiriAI(pid_t *outPID, uid_t *outUID) {
+    return findProcessByPath(kSiriAIPath, outPID, outUID, NULL);
 }
 
 static NSString *userConfigPathForUID(uid_t uid) {
@@ -186,17 +203,17 @@ static BOOL readAndSyncConfig(uid_t uid, gid_t gid) {
     return YES;
 }
 
-static BOOL isMenuBarAgentInjected(pid_t pid) {
-    if (pid <= 0 || menuBarPIDToken == NOTIFY_TOKEN_INVALID) return NO;
+static BOOL isPIDInjected(int token, pid_t pid) {
+    if (pid <= 0 || token == NOTIFY_TOKEN_INVALID) return NO;
     uint64_t statePID = 0;
-    if (notify_get_state(menuBarPIDToken, &statePID) != NOTIFY_STATUS_OK) return NO;
+    if (notify_get_state(token, &statePID) != NOTIFY_STATUS_OK) return NO;
     return statePID == (uint64_t)pid;
 }
 
-static void clearInjectedPIDState(void) {
-    if (menuBarPIDToken != NOTIFY_TOKEN_INVALID) {
-        notify_set_state(menuBarPIDToken, 0);
-        notify_post(kNotifyMenuBarPID);
+static void clearPIDState(int token, const char *name) {
+    if (token != NOTIFY_TOKEN_INVALID) {
+        notify_set_state(token, 0);
+        notify_post(name);
     }
 }
 
@@ -259,22 +276,24 @@ static int runLaunchctl(NSArray<NSString *> *args, NSString **outOutput) {
     return -1;
 }
 
-static BOOL recordInjectionAndCheckBackoff(uint64_t nowNs) {
+static BOOL recordInjectionAndCheckBackoff(uint64_t nowNs, uint64_t stamps[4], size_t *count,
+                                           uint64_t *untilNs, const char *label) {
     const uint64_t kWindowNs = 30ULL * NSEC_PER_SEC;
     const uint64_t kBackoffNs = 60ULL * NSEC_PER_SEC;
 
-    if (injectStampCount == 4 && (nowNs - injectTimestampsNs[0]) < kWindowNs) {
-        backoffUntilNs = nowNs + kBackoffNs;
+    if (*count == 4 && (nowNs - stamps[0]) < kWindowNs) {
+        *untilNs = nowNs + kBackoffNs;
         os_log_error(daemonLog,
-                     "Crash-loop detected (4 injections in <30s); pausing auto-injection for 60s");
+                     "Crash-loop detected on %{public}s (4 injections in <30s); pausing auto-injection for 60s",
+                     label);
         return NO;
     }
 
-    if (injectStampCount < 4) {
-        injectTimestampsNs[injectStampCount++] = nowNs;
+    if (*count < 4) {
+        stamps[(*count)++] = nowNs;
     } else {
-        memmove(&injectTimestampsNs[0], &injectTimestampsNs[1], 3 * sizeof(uint64_t));
-        injectTimestampsNs[3] = nowNs;
+        memmove(&stamps[0], &stamps[1], 3 * sizeof(uint64_t));
+        stamps[3] = nowNs;
     }
     return YES;
 }
@@ -282,44 +301,88 @@ static BOOL recordInjectionAndCheckBackoff(uint64_t nowNs) {
 static void resetBackoff(void) {
     injectStampCount = 0;
     backoffUntilNs = 0;
+    siriInjectStampCount = 0;
+    siriBackoffUntilNs = 0;
 }
 
-static void injectMenuBarAgent(uid_t uid) {
+static void injectService(uid_t uid, NSString *serviceLabel) {
     if (access(kInstalledDylibPath.fileSystemRepresentation, R_OK) != 0) {
         os_log_error(daemonLog, "Installed dylib missing at %{public}@; cannot inject", kInstalledDylibPath);
         return;
     }
 
-    NSString *target = [NSString stringWithFormat:@"gui/%u/com.apple.MenuBarAgent", uid];
+    NSString *target = [NSString stringWithFormat:@"gui/%u/%@", uid, serviceLabel];
     NSString *envArg = [NSString stringWithFormat:@"DYLD_INSERT_LIBRARIES=%@", kInstalledDylibPath];
 
     NSString *out = nil;
     int rc = runLaunchctl(@[@"debug", target, @"--environment", envArg], &out);
     if (rc != 0) {
-        os_log_error(daemonLog, "launchctl debug failed (rc=%d): %{public}@", rc, out ?: @"");
+        os_log_error(daemonLog, "launchctl debug %{public}@ failed (rc=%d): %{public}@", target, rc, out ?: @"");
         return;
     }
 
     out = nil;
     rc = runLaunchctl(@[@"kickstart", @"-kp", target], &out);
     if (rc != 0) {
-        os_log_error(daemonLog, "launchctl kickstart (inject) failed (rc=%d): %{public}@", rc, out ?: @"");
+        os_log_error(daemonLog, "launchctl kickstart (inject) %{public}@ failed (rc=%d): %{public}@", target, rc, out ?: @"");
         return;
     }
     os_log(daemonLog, "Injected LarpNotch into %{public}@ (%{public}@)", target, out ?: @"ok");
 }
 
-static void restartStockMenuBarAgent(uid_t uid) {
-    NSString *target = [NSString stringWithFormat:@"gui/%u/com.apple.MenuBarAgent", uid];
-    clearInjectedPIDState();
+static void restartStockService(uid_t uid, NSString *serviceLabel, int token, const char *notifyName) {
+    NSString *target = [NSString stringWithFormat:@"gui/%u/%@", uid, serviceLabel];
+    clearPIDState(token, notifyName);
 
     NSString *out = nil;
     int rc = runLaunchctl(@[@"kickstart", @"-kp", target], &out);
     if (rc != 0) {
-        os_log_error(daemonLog, "launchctl kickstart (stock) failed (rc=%d): %{public}@", rc, out ?: @"");
+        os_log_error(daemonLog, "launchctl kickstart (stock) %{public}@ failed (rc=%d): %{public}@", target, rc, out ?: @"");
         return;
     }
     os_log(daemonLog, "Restarted stock %{public}@ (%{public}@)", target, out ?: @"ok");
+}
+
+static void reconcileSiriAI(uid_t guiUID, BOOL enabled, BOOL enabledChanged, BOOL forceRestart, BOOL fromUserTrigger) {
+    pid_t siriPID = 0;
+    uid_t siriUID = 0;
+    if (!findSiriAI(&siriPID, &siriUID) || siriUID != guiUID) {
+        return;
+    }
+
+    BOOL injected = isPIDInjected(siriPIDToken, siriPID);
+    uint64_t nowNs = monotonicNowNs();
+
+    if (!forceRestart && !enabledChanged && siriLastActionNs != 0 &&
+        (nowNs - siriLastActionNs) < (4ULL * NSEC_PER_SEC)) {
+        return;
+    }
+
+    if (forceRestart) {
+        if (enabled) {
+            injectService(guiUID, @"com.apple.campo");
+        } else {
+            restartStockService(guiUID, @"com.apple.campo", siriPIDToken, kNotifySiriPID);
+        }
+        siriLastActionNs = monotonicNowNs();
+        return;
+    }
+
+    if (enabled && !injected) {
+        if (!fromUserTrigger && nowNs < siriBackoffUntilNs) {
+            return;
+        }
+        if (!fromUserTrigger && !recordInjectionAndCheckBackoff(nowNs, siriInjectTimestampsNs,
+                                                                &siriInjectStampCount, &siriBackoffUntilNs,
+                                                                "com.apple.campo")) {
+            return;
+        }
+        injectService(guiUID, @"com.apple.campo");
+        siriLastActionNs = monotonicNowNs();
+    } else if (!enabled && injected) {
+        restartStockService(guiUID, @"com.apple.campo", siriPIDToken, kNotifySiriPID);
+        siriLastActionNs = monotonicNowNs();
+    }
 }
 
 static void reconcile(BOOL forceRestart, BOOL fromUserTrigger) {
@@ -340,37 +403,34 @@ static void reconcile(BOOL forceRestart, BOOL fromUserTrigger) {
             resetBackoff();
         }
 
-        BOOL injected = isMenuBarAgentInjected(pid);
+        BOOL injected = isPIDInjected(menuBarPIDToken, pid);
         uint64_t nowNs = monotonicNowNs();
 
-        if (!forceRestart && !enabledChanged && lastActionNs != 0 &&
-            (nowNs - lastActionNs) < (4ULL * NSEC_PER_SEC)) {
-            return;
+        BOOL skipMenuBar = (!forceRestart && !enabledChanged && lastActionNs != 0 &&
+                            (nowNs - lastActionNs) < (4ULL * NSEC_PER_SEC));
+        if (!skipMenuBar) {
+            if (forceRestart) {
+                if (enabled) {
+                    injectService(uid, @"com.apple.MenuBarAgent");
+                } else {
+                    restartStockService(uid, @"com.apple.MenuBarAgent", menuBarPIDToken, kNotifyMenuBarPID);
+                }
+                lastActionNs = monotonicNowNs();
+            } else if (enabled && !injected) {
+                if (fromUserTrigger || (nowNs >= backoffUntilNs &&
+                                        recordInjectionAndCheckBackoff(nowNs, injectTimestampsNs,
+                                                                       &injectStampCount, &backoffUntilNs,
+                                                                       "com.apple.MenuBarAgent"))) {
+                    injectService(uid, @"com.apple.MenuBarAgent");
+                    lastActionNs = monotonicNowNs();
+                }
+            } else if (!enabled && injected) {
+                restartStockService(uid, @"com.apple.MenuBarAgent", menuBarPIDToken, kNotifyMenuBarPID);
+                lastActionNs = monotonicNowNs();
+            }
         }
 
-        if (forceRestart) {
-            if (enabled) {
-                injectMenuBarAgent(uid);
-            } else {
-                restartStockMenuBarAgent(uid);
-            }
-            lastActionNs = monotonicNowNs();
-            return;
-        }
-
-        if (enabled && !injected) {
-            if (!fromUserTrigger && nowNs < backoffUntilNs) {
-                return;
-            }
-            if (!fromUserTrigger && !recordInjectionAndCheckBackoff(nowNs)) {
-                return;
-            }
-            injectMenuBarAgent(uid);
-            lastActionNs = monotonicNowNs();
-        } else if (!enabled && injected) {
-            restartStockMenuBarAgent(uid);
-            lastActionNs = monotonicNowNs();
-        }
+        reconcileSiriAI(uid, enabled, enabledChanged, forceRestart, fromUserTrigger);
     }
 }
 
@@ -392,6 +452,9 @@ int main(void) {
 
         if (notify_register_check(kNotifyMenuBarPID, &menuBarPIDToken) != NOTIFY_STATUS_OK) {
             menuBarPIDToken = NOTIFY_TOKEN_INVALID;
+        }
+        if (notify_register_check(kNotifySiriPID, &siriPIDToken) != NOTIFY_STATUS_OK) {
+            siriPIDToken = NOTIFY_TOKEN_INVALID;
         }
 
         publishDaemonPID((uint64_t)getpid());

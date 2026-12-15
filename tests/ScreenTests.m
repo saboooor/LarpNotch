@@ -40,16 +40,19 @@ static void verifyHUD(id<ScreenQueries> screen, CGRect expected) {
 static void fixture(BOOL force) {
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     NIConfig missing = NILoadConfig(path, OS_LOG_DISABLED);
-    assert(missing.enabled && missing.nowPlayingWidth == 366 && missing.squareTopCorners && missing.earRadius == 8.0);
+    assert(missing.enabled && missing.nowPlayingWidth == 366 && missing.squareTopCorners && missing.matchCornerRadius && !missing.bottomCornersEnabled && !missing.bottomCornersNative && missing.bottomCornerRadius == 0.0 && missing.earRadius == 8.0);
     assert(!missing.forceHUDFrame && !missing.paddingX && !missing.paddingY && missing.expandedWidth == 440);
     for (NSString *invalid in @[@"{", @"[]", @"{\"enabled\":1}", @"{\"enabled\":\"yes\"}",
                                @"{\"forceHUDFrame\":1,\"paddingX\":3}",
                                @"{\"squareTopCorners\":\"yes\"}",
-                               @"{\"earRadius\":-1}", @"{\"earRadius\":65}", @"{\"earRadius\":true}", @"{\"earRadius\":\"8\"}",
+                               @"{\"earRadius\":-1}", @"{\"earRadius\":65}", @"{\"earRadius\":true}", @"{\"earRadius\":\"8\"}", @"{\"matchCornerRadius\":\"yes\"}", @"{\"matchCornerRadius\":1}", @"{\"roundBottomScreenCorners\":\"yes\"}", @"{\"roundBottomScreenCorners\":0}",
+                               @"{\"bottomCornersEnabled\":\"yes\"}", @"{\"bottomCornersEnabled\":1}",
+                               @"{\"bottomCornersNative\":\"yes\"}", @"{\"bottomCornersNative\":1}",
+                               @"{\"bottomCornerRadius\":-1}", @"{\"bottomCornerRadius\":65}", @"{\"bottomCornerRadius\":true}", @"{\"bottomCornerRadius\":\"20\"}",
                                @"{\"paddingX\":true,\"paddingY\":1}", @"{\"paddingY\":101}"]) {
         assert([invalid writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         NIConfig bad = NILoadConfig(path, OS_LOG_DISABLED);
-        assert(bad.enabled && !bad.forceHUDFrame && bad.squareTopCorners && bad.earRadius == 8.0 && !bad.paddingX && !bad.paddingY);
+        assert(bad.enabled && !bad.forceHUDFrame && bad.squareTopCorners && !bad.bottomCornersEnabled && !bad.bottomCornersNative && bad.bottomCornerRadius == 0.0 && bad.earRadius == 8.0 && !bad.paddingX && !bad.paddingY);
     }
     for (NSString *invalidWidth in @[@"true", @"null", @"-1", @"0", @"1025", @"[]"]) {
         NSString *data = [NSString stringWithFormat:@"{\"expandedWidth\":%@,\"paddingX\":2}", invalidWidth];
@@ -64,10 +67,15 @@ static void fixture(BOOL force) {
     assert([@"{\"earRadius\":0,\"enabled\":false}" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     NIConfig disabledCfg = NILoadConfig(path, OS_LOG_DISABLED);
     assert(disabledCfg.earRadius == 0.0 && !disabledCfg.enabled);
-    NSString *json = @"{\"forceHUDFrame\":true,\"squareTopCorners\":false,\"earRadius\":12.5,\"paddingX\":3,\"paddingY\":-2,\"nowPlayingWidth\":398.5}";
+    // Legacy roundBottomScreenCorners still migrates when bottomCornersEnabled is omitted.
+    assert([@"{\"roundBottomScreenCorners\":true}" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    NIConfig legacyBottom = NILoadConfig(path, OS_LOG_DISABLED);
+    assert(legacyBottom.bottomCornersEnabled && !legacyBottom.bottomCornersNative && legacyBottom.bottomCornerRadius == 0.0);
+
+    NSString *json = @"{\"forceHUDFrame\":true,\"squareTopCorners\":false,\"matchCornerRadius\":false,\"bottomCornersEnabled\":true,\"bottomCornersNative\":true,\"bottomCornerRadius\":18.5,\"earRadius\":12.5,\"paddingX\":3,\"paddingY\":-2,\"nowPlayingWidth\":398.5}";
     assert([json writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     NIConfig custom = NILoadConfig(path, OS_LOG_DISABLED);
-    assert(custom.enabled && custom.nowPlayingWidth == 398.5 && custom.expandedWidth == 440 && custom.earRadius == 12.5);
+    assert(custom.enabled && custom.nowPlayingWidth == 398.5 && custom.expandedWidth == 440 && !custom.matchCornerRadius && custom.bottomCornersEnabled && custom.bottomCornersNative && custom.bottomCornerRadius == 18.5 && custom.earRadius == 12.5);
     assert(custom.forceHUDFrame && !custom.squareTopCorners && custom.paddingX == 3 && custom.paddingY == -2);
     assert([NSFileManager.defaultManager removeItemAtPath:path error:nil]);
     assert(!NIInstallScreenHooks(NSObject.class, missing, OS_LOG_DISABLED));
