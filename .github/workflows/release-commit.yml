@@ -75,15 +75,62 @@ jobs:
             exit 0
           fi
 
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          printf 'Built from commit `%s`.\n\n' "$COMMIT" > "$notes_file"
+          cat <<'EOF' >> "$notes_file"
+          ## Requirements
+
+          - **Apple Silicon Mac** (`arm64e`) with a built-in display notch
+          - **macOS 27** (tested on macOS 27.3 / build 26C60)
+          - **Administrator privileges** (to install the background service)
+          - **System Integrity Protection (SIP) disabled**
+
+          ### Why SIP must be disabled
+
+          LarpNotch injects `LarpNotch.dylib` into Apple-signed system services (`MenuBarAgent`, and optionally `Siri AI`) via `launchctl debug` / `DYLD_INSERT_LIBRARIES` to customize the native notch HUD. macOS System Integrity Protection blocks debugging and library injection into Apple system binaries by default, so LarpNotch cannot attach while SIP is enabled.
+
+          > **Note:** Disabling SIP reduces macOS system-level security protections. You can re-enable it at any time from macOS Recovery by running `csrutil enable`.
+
+          ---
+
+          ## 1. Disable System Integrity Protection (SIP)
+
+          1. Shut down your Mac completely.
+          2. Press and hold the **Power / Touch ID** button until **"Loading startup options"** appears.
+          3. Click **Options**, then click **Continue** (select your account and enter your password if prompted).
+          4. In the top menu bar, open **Utilities → Terminal**.
+          5. Run:
+             ```sh
+             csrutil disable
+             ```
+          6. Type `y` to confirm and enter your administrator password.
+          7. Restart your Mac (**Apple menu → Restart**).
+          8. *(Optional)* Open Terminal after rebooting and run `csrutil status` to verify it reports `System Integrity Protection status: disabled.`
+
+          ---
+
+          ## 2. Install LarpNotch & Allow Past Gatekeeper
+
+          Because this build is ad-hoc signed and not notarized with an Apple Developer ID, macOS Gatekeeper will block it on first launch.
+
+          1. Download **`LarpNotch.zip`** from the assets below and double-click to unzip it.
+          2. Drag **`LarpNotch.app`** into your **`/Applications`** folder.
+          3. Double-click **`LarpNotch.app`** to open it. When macOS displays *"Apple could not verify “LarpNotch.app” is free of malware that may harm your Mac or compromise your privacy"*, click **Done** (do **not** move it to Trash).
+          4. Open **System Settings → Privacy & Security**.
+          5. Scroll down to the **Security** section, find the notice for **`LarpNotch.app`**, and click **Open Anyway**.
+          6. Confirm with Touch ID or your administrator password, then click **Open**.
+          7. Click the **LarpNotch** icon in the menu bar, go to the **Service** tab, and click **Set Up…** to install and start the background service.
+          EOF
+
           # Older jobs can finish after newer ones. Only promote the current main tip.
           head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
           latest=false
           if [[ "$COMMIT" == "$head" ]]; then latest=true; fi
           if [[ "$draft" == true ]]; then
             gh release upload "$tag" LarpNotch.zip update.json --clobber
-            gh release edit "$tag" --draft=false --latest="$latest"
+            gh release edit "$tag" --notes-file "$notes_file" --draft=false --latest="$latest"
           else
             gh release create "$tag" LarpNotch.zip update.json \
               --target "$COMMIT" --title "Build $BUILD_NUMBER" \
-              --notes "Built from commit $COMMIT." --latest="$latest"
+              --notes-file "$notes_file" --latest="$latest"
           fi
