@@ -1,0 +1,89 @@
+name: Release one commit
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        type: string
+        required: true
+      build:
+        type: number
+        required: true
+
+concurrency:
+  group: release-${{ inputs.commit }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    env:
+      COMMIT: ${{ inputs.commit }}
+      BUILD_NUMBER: ${{ inputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Build and verify LarpNotch
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          make BUILD_NUMBER="$BUILD_NUMBER"
+          codesign --verify --deep --strict build/LarpNotch.app
+          make test-ci
+
+      - name: Package the app and update metadata
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent build/LarpNotch.app "$RUNNER_TEMP/LarpNotch.zip"
+          printf '{"build":%s,"commit":"%s"}\n' "$BUILD_NUMBER" "$COMMIT" > "$RUNNER_TEMP/update.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ inputs.commit }}
+          path: |
+            ${{ runner.temp }}/LarpNotch.zip
+            ${{ runner.temp }}/update.json
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ inputs.commit }}
+
+      - name: Publish the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ inputs.commit }}
+          BUILD_NUMBER: ${{ inputs.build }}
+        shell: bash
+        run: |
+          tag="build-${COMMIT:0:12}"
+          draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "$draft" == false ]]; then
+            echo "Release $tag already exists."
+            exit 0
+          fi
+
+          # Older jobs can finish after newer ones. Only promote the current main tip.
+          head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          latest=false
+          if [[ "$COMMIT" == "$head" ]]; then latest=true; fi
+          if [[ "$draft" == true ]]; then
+            gh release upload "$tag" LarpNotch.zip update.json --clobber
+            gh release edit "$tag" --draft=false --latest="$latest"
+          else
+            gh release create "$tag" LarpNotch.zip update.json \
+              --target "$COMMIT" --title "Build $BUILD_NUMBER" \
+              --notes "Built from commit $COMMIT." --latest="$latest"
+          fi

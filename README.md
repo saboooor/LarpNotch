@@ -10,6 +10,14 @@ Click the notch icon in the menu bar to open LarpNotch. The main panel has quick
 
 Click outside the panel to close it. Settings save automatically. Use **•••** to reset preferences or quit the settings app.
 
+## GitHub releases
+
+[Release Build](.github/workflows/release.yml) runs on pushes to `main`. Each commit in a push gets its own [macOS build and tests](.github/workflows/release-commit.yml). A failed build skips that commit’s release and leaves the others running.
+
+Each release uses the tag `build-<first 12 characters of the commit SHA>` and includes `LarpNotch.zip` and `update.json`. Only the current tip of `main` is marked **Latest**. Rerunning the workflow skips already published releases.
+
+For pushes larger than the [GitHub Actions matrix limit](https://docs.github.com/en/actions/reference/limits) of 256 commits, split the push into smaller batches. The workflow stops before publishing if the push exceeds that limit.
+
 ## Build & Run
 
 ```sh
