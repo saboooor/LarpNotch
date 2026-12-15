@@ -109,17 +109,27 @@ build/ci-windowserver-tests: tests/WindowServerHookTests.m src/WindowServerHooks
 	$(CC) $(CI_FLAGS) $(filter %.m,$^) -framework Foundation -framework CoreGraphics -o $@
 	codesign -f -s - $@
 
-test-ci: build/ci-tests build/ci-corner-tests build/ci-spotlight-tests build/ci-screencorner-tests build/ci-nowplaying-tests build/ci-windowserver-tests
+build/ci-layout-config.o: src/Config.m src/LarpNotch.h Makefile | build
+	$(CC) $(CI_FLAGS) -c $< -o $@
+
+build/ci-layout-tests: tests/NowPlayingLayout.swift build/ci-layout-config.o src/LarpNotch.h Makefile | build
+	xcrun swiftc -target arm64-apple-macosx14.0 -parse-as-library -import-objc-header src/LarpNotch.h $< build/ci-layout-config.o -o $@
+	codesign -f -s - $@
+
+# Hosted macOS images can differ from the target OS. Keep host-specific checks in make test.
+test-ci: build/ci-tests build/ci-corner-tests build/ci-spotlight-tests build/ci-screencorner-tests build/ci-nowplaying-tests build/ci-windowserver-tests build/ci-layout-tests
 	./build/ci-tests
 	./build/ci-tests --force
 	./build/ci-corner-tests
 	./build/ci-spotlight-tests
 	./build/ci-screencorner-tests
-	./build/ci-windowserver-tests
-	./build/ci-nowplaying-tests
+	./build/ci-windowserver-tests --portable
+	./build/ci-nowplaying-tests --portable
+	LARPNOTCH_CONFIG='{}' ./build/ci-layout-tests 366
+	LARPNOTCH_CONFIG='{"nowPlayingWidth":386,"expandedWidth":440}' ./build/ci-layout-tests 386
 
 clean:
-	rm -rf $(DYLIB) $(DAEMON) $(APP) build/tests build/width-tests build/width-test.dylib build/width-test.json build/layout-config.o build/layout-tests build/nowplaying-tests build/corner-tests build/spotlight-tests build/screencorner-tests build/windowserver-tests build/ci-tests build/ci-corner-tests build/ci-spotlight-tests build/ci-screencorner-tests build/ci-windowserver-tests build/ci-nowplaying-tests build/bubble-render-tests
+	rm -rf $(DYLIB) $(DAEMON) $(APP) build/tests build/width-tests build/width-test.dylib build/width-test.json build/layout-config.o build/layout-tests build/nowplaying-tests build/corner-tests build/spotlight-tests build/screencorner-tests build/windowserver-tests build/ci-tests build/ci-corner-tests build/ci-spotlight-tests build/ci-screencorner-tests build/ci-windowserver-tests build/ci-nowplaying-tests build/ci-layout-config.o build/ci-layout-tests build/bubble-render-tests
 
 build/corner-tests: tests/CornerHookTests.m src/CornerHooks.m src/LarpNotch.h Makefile | build
 	$(CC) $(FLAGS) $(filter %.m,$^) $(LIBS) -o $@

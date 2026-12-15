@@ -20,7 +20,7 @@ static int findNowPlayingInsn(uint32_t out[2]) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
         os_log_t log = os_log_create("com.local.larpnotch", "NowPlayingHookTests");
         NIConfig cfg = NI_DEFAULT_CONFIG;
@@ -29,6 +29,11 @@ int main(void) {
         if (NIInstallNowPlayingHooks(cfg, log)) {
             fprintf(stderr, "FAIL: expected NO when NowPlayingUI is not loaded\n");
             return 1;
+        }
+
+        if (argc == 2 && strcmp(argv[1], "--portable") == 0) {
+            puts("Now Playing unloaded-framework fixture passed (host binary check excluded)");
+            return 0;
         }
 
         void *handle = dlopen("/System/Library/PrivateFrameworks/NowPlayingUI.framework/Versions/A/NowPlayingUI", RTLD_NOW);

@@ -3,6 +3,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <math.h>
 #import <stdio.h>
+#import <string.h>
 
 // Synthetic 9-point CoreUI physical mm top-left corner wedge matching MacBook Air (W=290.306, H=188.819, r=4.019mm).
 // CoreUI Y-down coordinates: (0,0) = top-left apex, (0,H) = bottom-left apex.
@@ -33,7 +34,7 @@ static int countPathPoints(CGPathRef path) {
     return count;
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
         const double W = 290.306;
         const double H = 188.819;
@@ -142,6 +143,18 @@ int main(void) {
             return 1;
         }
 
+        CGPathRelease(scaledBL);
+        CGPathRelease(scaledBR);
+        CGPathRelease(bl);
+        CGPathRelease(br);
+        CGPathRelease(tl);
+        CGPathRelease(tr);
+
+        if (argc == 2 && strcmp(argv[1], "--portable") == 0) {
+            puts("WindowServer geometry and cursor fixtures passed (host symbol check excluded)");
+            return 0;
+        }
+
         // 3. Read-only SkyLight LC_SYMTAB symbol resolution check (never hooks or touches WindowServer).
         BOOL hasHookSlot = NO, hasRefreshSymbols = NO;
         BOOL resolvedAll = NIResolveWindowServerSymbolsForTesting(&hasHookSlot, &hasRefreshSymbols);
@@ -150,13 +163,6 @@ int main(void) {
                     hasHookSlot, hasRefreshSymbols);
             return 1;
         }
-
-        CGPathRelease(scaledBL);
-        CGPathRelease(scaledBR);
-        CGPathRelease(bl);
-        CGPathRelease(br);
-        CGPathRelease(tl);
-        CGPathRelease(tr);
 
         printf("WindowServerHook fixture passed (points=9 hookSlot=%d refreshSymbols=%d)\n",
                hasHookSlot, hasRefreshSymbols);
