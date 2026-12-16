@@ -24,6 +24,32 @@ typedef struct {
 - (BOOL)isFlipped { return YES; }
 @end
 
+// Reproduce the cursor callback cycle without overflowing the test process.
+// Reading a presentation parent while it is being built can apply another
+// opacity sample. Cap the recursion so a regression fails deterministically.
+@interface SpotCursorProbe : CALayer
+@property (nonatomic, strong) SpotCursorProbe *sourceModel;
+@property (nonatomic) BOOL sampling;
+@property (nonatomic) NSUInteger parentReads;
+@property (nonatomic) NSUInteger depth;
+@property (nonatomic) NSUInteger maxDepth;
+@end
+
+@implementation SpotCursorProbe
+- (instancetype)modelLayer {
+    return _sourceModel ?: [super modelLayer];
+}
+- (CALayer *)superlayer {
+    if (_sampling && ++_parentReads <= 8) {
+        _depth++;
+        _maxDepth = MAX(_maxDepth, _depth);
+        self.opacity = 1.0f - self.opacity;
+        _depth--;
+    }
+    return [super superlayer];
+}
+@end
+
 static TestCACornerRadii readRadii(CALayer *layer) {
     SEL sel = NSSelectorFromString(@"cornerRadii");
     TestCACornerRadii (*fn)(id, SEL) = (TestCACornerRadii (*)(id, SEL))[layer methodForSelector:sel];
@@ -94,7 +120,7 @@ int main(void) {
         rootLayer.bounds = CGRectMake(0, 0, 620.0, 189.0);
 
         // Bar container sits 50 pt inside left edge and 32 pt down (= exact screenTop).
-        CALayer *barHost = [CALayer layer];
+        SpotCursorProbe *barHost = [SpotCursorProbe layer];
         barHost.anchorPoint = CGPointZero;
         barHost.position = CGPointMake(205.0, 32.0);
         barHost.bounds = CGRectMake(0, 0, 210.0, 39.0);
@@ -260,6 +286,74 @@ int main(void) {
         if (hasSDFClass && ![earLayer animationForKey:@"LarpNotchEarSync.expandCR"]) {
             fprintf(stderr, "FAIL: missing mirrored LarpNotchEarSync animation on Spotlight earLayer\n");
             return 1;
+        }
+
+        [mainSDF removeAllAnimations];
+        if ([earLayer animationForKey:@"LarpNotchEarSync.expandCR"]) {
+            fprintf(stderr, "FAIL: cleared glass animations left an ear animation\n");
+            return 1;
+        }
+
+        if (hasSDFClass) {
+            // The two edges of a centered pulse move in opposite directions.
+            // Copy the pulse timing, and keep the path pinned to the bezel.
+            mainSDF.anchorPoint = CGPointMake(0.5, 0.5);
+            mainSDF.position = CGPointMake(260, 53);
+            CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+            pulse.fromValue = @1;
+            pulse.toValue = @0.95;
+            pulse.duration = 0.6;
+            pulse.autoreverses = YES;
+            pulse.repeatCount = 3;
+            [mainSDF addAnimation:pulse forKey:@"pulse"];
+            CABasicAnimation *ears = (id)[earLayer animationForKey:@"LarpNotchEarSync.pulse"];
+            CGRect end = ears ? CGPathGetBoundingBox((__bridge CGPathRef)ears.toValue) : CGRectZero;
+            if (!ears.autoreverses || ears.repeatCount != 3 || ears.duration != pulse.duration ||
+                fabs(CGRectGetMinX(end) - (13 - 41.8)) > 0.01 ||
+                fabs(CGRectGetMaxX(end) - (507 + 41.8)) > 0.01 ||
+                fabs(CGRectGetMinY(end) + 16) > 0.01) {
+                fprintf(stderr, "FAIL: pulse timing or anchor drift, end=(%.2f, %.2f, %.2f)\\n",
+                        CGRectGetMinX(end), CGRectGetMaxX(end), CGRectGetMinY(end));
+                return 1;
+            }
+            [mainSDF removeAnimationForKey:@"pulse"];
+            if ([earLayer animationForKey:@"LarpNotchEarSync.pulse"]) {
+                fprintf(stderr, "FAIL: cancelled pulse left an ear animation\n");
+                return 1;
+            }
+            mainSDF.anchorPoint = CGPointZero;
+            mainSDF.position = CGPointZero;
+
+            // SwiftUI moves the wrapper and updates the glass in separate calls.
+            Class pmCls = NSClassFromString(@"CAPresentationModifier");
+            if (pmCls) {
+                SEL initSel = NSSelectorFromString(@"initWithKeyPath:initialValue:additive:");
+                SEL add = NSSelectorFromString(@"addPresentationModifier:");
+                SEL remove = NSSelectorFromString(@"removePresentationModifier:");
+                id (*create)(id, SEL, NSString *, id, BOOL) = (void *)[pmCls instanceMethodForSelector:initSel];
+                void (*attach)(id, SEL, id) = (void *)[CALayer instanceMethodForSelector:add];
+                void (*detach)(id, SEL, id) = (void *)[CALayer instanceMethodForSelector:remove];
+                void (*update)(id, SEL, id) = (void *)[pmCls instanceMethodForSelector:@selector(setValue:)];
+                id shift = create([pmCls alloc], initSel, @"position.x", @9, NO);
+                id width = create([pmCls alloc], initSel, @"bounds.size.width", @502, NO);
+                attach(sdfWrapper, add, shift);
+                attach(mainSDF, add, width);
+                for (int inset = 9; inset >= 0; --inset) {
+                    update(shift, @selector(setValue:), @(inset));
+                    if (fabs(earLayer.position.x - inset) > 0.01) {
+                        fprintf(stderr, "FAIL: wrapper motion lagged at inset %d (x=%.2f)\\n", inset, earLayer.position.x);
+                        return 1;
+                    }
+                    update(width, @selector(setValue:), @(520 - 2 * inset));
+                    if (earLayer.hidden || fabs(earLayer.bounds.size.width - (520 - 2 * inset)) > 0.01 ||
+                        fabs(earLayer.position.x - inset) > 0.01) {
+                        fprintf(stderr, "FAIL: simultaneous width and position modifiers at inset %d\\n", inset);
+                        return 1;
+                    }
+                }
+                detach(mainSDF, remove, width);
+                detach(sdfWrapper, remove, shift);
+            }
         }
 
         // 6. Detaching FluidWindow downward by 40 pt restores rounded corners AND hides ears; snapping back restores both.
@@ -447,6 +541,191 @@ int main(void) {
                 return 1;
             }
             [siriGroup removeFromSuperlayer];
+
+            // The Siri fill in the recording starts about 10 pt inside each upper edge.
+            // Both joins must reach the fill, then taper before the waveform and lower corners.
+            mainSDF.cornerRadius = 48;
+            for (int side = 0; side < 2; ++side) {
+                CGFloat edge = side ? 520 : 0;
+                CGFloat dir = side ? -1 : 1;
+                if (!CGPathContainsPoint(earLayer.path, NULL, CGPointMake(edge + dir * 10, 3), false) ||
+                    !CGPathContainsPoint(earLayer.path, NULL, CGPointMake(edge + dir * 6, 8), false) ||
+                    CGPathContainsPoint(earLayer.path, NULL, CGPointMake(edge + dir * 3, 30), false) ||
+                    CGPathContainsPoint(earLayer.path, NULL, CGPointMake(edge + dir * 15, 1), false)) {
+                    fprintf(stderr, "FAIL: Siri ear does not taper into the fill on side %d\n", side);
+                    return 1;
+                }
+            }
+            mainSDF.cornerRadius = 44;
+
+            // The glass can extend nine points past each edge of the visible
+            // bar. The ears must end on the moving clip, even with a static SDF.
+            CALayer *clip = [CALayer layer];
+            clip.anchorPoint = CGPointZero;
+            clip.bounds = CGRectMake(0, 0, 502, 106);
+            clip.position = CGPointMake(9, 0);
+            sdfWrapper.mask = clip;
+            for (int inset = 9; inset >= 0; --inset) {
+                clip.position = CGPointMake(inset, 0);
+                clip.bounds = CGRectMake(0, 0, 520 - 2 * inset, 106);
+                CGRect visible = [earLayer convertRect:earLayer.bounds toLayer:barHost];
+                if (earLayer.hidden || fabs(CGRectGetMinX(visible) - inset) > 0.01 ||
+                    fabs(CGRectGetMaxX(visible) - (520 - inset)) > 0.01) {
+                    fprintf(stderr, "FAIL: detached ears at moving mask inset %d (%.2f..%.2f)\n",
+                            inset, CGRectGetMinX(visible), CGRectGetMaxX(visible));
+                    return 1;
+                }
+            }
+            sdfWrapper.mask = nil;
+
+            // An animated mask on the bar must not crop off both outward curves.
+            barHost.masksToBounds = YES;
+            CGRect projected = [earLayer convertRect:earLayer.bounds toLayer:rootLayer];
+            if (earLayer.superlayer != rootLayer || earLayer.hidden ||
+                fabs(projected.origin.x - 50) > 0.1 || fabs(projected.origin.y - 32) > 0.1) {
+                fprintf(stderr, "FAIL: ears clipped or misplaced by a masked Spotlight bar\n");
+                return 1;
+            }
+            barHost.masksToBounds = NO;
+            if (earLayer.superlayer != barHost || countEarLayers(rootLayer) != 1) {
+                fprintf(stderr, "FAIL: Spotlight ears did not return to the unmasked host\n");
+                return 1;
+            }
+
+            // A brief overshoot, then settling back without a leaf-layer update.
+            barHost.position = CGPointMake(50, 45);
+            if (!earLayer.hidden) {
+                fprintf(stderr, "FAIL: detached bar retained ears\n");
+                return 1;
+            }
+            barHost.position = CGPointMake(50, 32);
+            if (earLayer.hidden || earLayer.superlayer != barHost) {
+                fprintf(stderr, "FAIL: settling the ancestor alone did not restore the ears\n");
+                return 1;
+            }
+
+            mainSDF.cornerRadius = 0;
+            if (earLayer.hidden || !earLayer.path || fabs(CGPathGetBoundingBox(earLayer.path).origin.x + 44) > 0.1) {
+                fprintf(stderr, "FAIL: transitory radius reset removed the attached ears\n");
+                return 1;
+            }
+            mainSDF.cornerRadius = 44;
+
+            // Spotlight crossfades the glass while its black fill is still visible.
+            CALayer *fill = [CALayer layer];
+            fill.anchorPoint = CGPointZero;
+            fill.bounds = mainSDF.bounds;
+            fill.backgroundColor = NSColor.blackColor.CGColor;
+            [barHost addSublayer:fill];
+            for (int frame = 0; frame <= 20; ++frame) {
+                sdfWrapper.opacity = fabsf(frame - 10.0f) / 10.0f;
+                if (earLayer.hidden || earLayer.opacity < 0.999f || countEarLayers(rootLayer) != 1 ||
+                    fabs(earLayer.bounds.size.width - 520) > 0.1) {
+                    fprintf(stderr, "FAIL: ear blink during Spotlight crossfade at frame %d\n", frame);
+                    return 1;
+                }
+            }
+            sdfWrapper.hidden = YES;
+            fill.hidden = YES;
+            if (!earLayer.hidden) {
+                fprintf(stderr, "FAIL: hidden fill kept orphan ears\n");
+                return 1;
+            }
+            fill.hidden = NO;
+            if (earLayer.hidden) {
+                fprintf(stderr, "FAIL: visible black fill did not restore the ears\n");
+                return 1;
+            }
+            // When glass disappears, the remaining backing can bleed past
+            // its parent's clip. Keep the last glass curve on the visible edges.
+            barHost.masksToBounds = YES;
+            fill.bounds = CGRectMake(0, 0, 538, 115);
+            fill.position = CGPointMake(-9, -9);
+            fill.cornerRadius = 53;
+            CGRect fillEdges = [earLayer convertRect:earLayer.bounds toLayer:barHost];
+            if (earLayer.hidden || fabs(fillEdges.origin.x) > 0.01 ||
+                fabs(fillEdges.size.width - 520) > 0.01 ||
+                fabs(CGPathGetBoundingBox(earLayer.path).origin.x + 44) > 0.01) {
+                fprintf(stderr, "FAIL: oversized backing separated the ears from the clip\n");
+                return 1;
+            }
+            fill.bounds = mainSDF.bounds;
+            fill.position = CGPointZero;
+            fill.cornerRadius = 0;
+            barHost.masksToBounds = NO;
+            // A dark unrelated layer in the same window must not inherit the bar's ears.
+            CALayer *unrelated = [CALayer layer];
+            unrelated.bounds = CGRectMake(0, 0, 260, 56);
+            unrelated.position = CGPointMake(260, 28);
+            unrelated.backgroundColor = NSColor.blackColor.CGColor;
+            [barHost addSublayer:unrelated];
+            [fill removeFromSuperlayer];
+            if (!earLayer.hidden) {
+                fprintf(stderr, "FAIL: removing the last fill left orphan ears\n");
+                return 1;
+            }
+            [unrelated removeFromSuperlayer];
+            sdfWrapper.hidden = NO;
+            if (earLayer.hidden || countEarLayers(rootLayer) != 1) {
+                fprintf(stderr, "FAIL: the glass did not reclaim its ears after fill removal\n");
+                return 1;
+            }
+        }
+
+        // Visibility updates on a cursor and its presentation copy must
+        // reach Core Animation without walking either one's parent chain.
+        SpotCursorProbe *cursor = [SpotCursorProbe layer];
+        SpotCursorProbe *sample = [SpotCursorProbe layer];
+        sample.sourceModel = cursor;
+        for (SpotCursorProbe *probe in @[sample, cursor]) {
+            probe.sampling = YES;
+            probe.opacity = 0.25f;
+            probe.hidden = YES;
+            probe.sampling = NO;
+            if (probe.parentReads || !probe.hidden || fabsf(probe.opacity - 0.25f) > 0.001f) {
+                fprintf(stderr, "FAIL: cursor %s re-entered layer traversal (%lu parent reads)\n",
+                        probe == cursor ? "model" : "presentation", (unsigned long)probe.parentReads);
+                return 1;
+            }
+        }
+
+        if (hasSDFClass) {
+            // Even a legitimate bar ancestor can receive a second opacity
+            // change synchronously while the first update resolves its window.
+            barHost.sampling = YES;
+            sdfWrapper.opacity = 0.5f;
+            barHost.sampling = NO;
+            barHost.opacity = 1.0f;
+            sdfWrapper.opacity = 1.0f;
+            if (barHost.maxDepth != 1 || earLayer.hidden || fabsf(earLayer.opacity - 1) > 0.001f) {
+                fprintf(stderr, "FAIL: nested visibility depth %lu or lost bar opacity\n",
+                        (unsigned long)barHost.maxDepth);
+                return 1;
+            }
+        }
+
+        // Exercise AppKit's real cursor class in the hidden fixture window.
+        if (@available(macOS 14.0, *)) {
+            NSTextInsertionIndicator *indicator =
+                [[NSTextInsertionIndicator alloc] initWithFrame:NSMakeRect(80, 50, 2, 22)];
+            indicator.wantsLayer = YES;
+            [content addSubview:indicator];
+            for (int blink = 0; blink < 32; ++blink) {
+                indicator.displayMode = (blink & 1) ? NSTextInsertionIndicatorDisplayModeVisible
+                                                    : NSTextInsertionIndicatorDisplayModeHidden;
+                [indicator layoutSubtreeIfNeeded];
+                [CATransaction flush];
+            }
+            [indicator removeFromSuperview];
+            // Flushing attaches AppKit's clipping layers above the content
+            // view. The overlay can move above that clip within the same window.
+            CALayer *windowRoot = rootLayer;
+            while (windowRoot.superlayer) windowRoot = windowRoot.superlayer;
+            if (win.isVisible || (hasSDFClass && (earLayer.hidden || findEarLayer(windowRoot) != earLayer ||
+                                                   countEarLayers(windowRoot) != 1))) {
+                fprintf(stderr, "FAIL: cursor changes disturbed the offscreen Spotlight bar\n");
+                return 1;
+            }
         }
 
         printf("SpotlightHooks fixture passed (sdf=%s hasRadiiAPI=%d hasEars=%d)\n",

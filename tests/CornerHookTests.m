@@ -428,27 +428,31 @@ int main(void) {
                         (unsigned long)metaPillA.sublayers.count, overlayA ? overlayA.hidden : -1);
                 return 1;
             }
-            // Verify unified flipped path covers top bleed + flat top-corner fill + left/right concave ears.
+            // Verify ear-only flipped path covers left/right concave ears + 1 pt edge overlap,
+            // leaving the pill's top interior uncovered (top corners are squared natively via maskedCorners).
             // metaPillA is at y=-32, w=310, h=69.59 -> screenTopY=32.0, earRadius=8.0 -> x spans [-8..318].
             CGRect bboxA = CGPathGetBoundingBox(overlayA.path);
             if (fabs(bboxA.origin.x - (-8.0)) > 0.05 || fabs(CGRectGetMaxX(bboxA) - 318.0) > 0.05 ||
-                fabs(bboxA.origin.y - 0.0) > 0.05) {
-                fprintf(stderr, "FAIL: unified overlayA bbox mismatch (%.2f, %.2f, %.2f, %.2f)\n",
+                fabs(bboxA.origin.y - 0.0) > 0.05 || fabs(CGRectGetMaxY(bboxA) - 40.0) > 0.05) {
+                fprintf(stderr, "FAIL: ear-only overlayA bbox mismatch (%.2f, %.2f, %.2f, %.2f)\n",
                         bboxA.origin.x, bboxA.origin.y, bboxA.size.width, bboxA.size.height);
                 return 1;
             }
-            // Flat top-corner fill inside pill bounds (y >= 32.0) + left/right concave fillets (r=8.0, Y-down):
+            // Concave ear fillets (r=8.0, Y-down) + 1 pt side overlap, NO center top fill-in:
+            // Center (155, 35) and inner top-corner points (5, 33) / (305, 33) must NOT be in overlayA.path.
             // Left ear fills inner top-right (-0.8, 32.8) and leaves outer bottom-left cutout (-6.4, 38.4) empty.
             // Right ear fills inner top-left (310.8, 32.8) and leaves outer bottom-right cutout (316.4, 38.4) empty.
-            if (!CGPathContainsPoint(overlayA.path, NULL, CGPointMake(1.0, 33.0), false) ||
-                !CGPathContainsPoint(overlayA.path, NULL, CGPointMake(155.0, 35.0), false) ||
-                !CGPathContainsPoint(overlayA.path, NULL, CGPointMake(309.0, 33.0), false) ||
+            if (!CGPathContainsPoint(overlayA.path, NULL, CGPointMake(0.5, 33.0), false) ||
+                CGPathContainsPoint(overlayA.path, NULL, CGPointMake(5.0, 33.0), false) ||
+                CGPathContainsPoint(overlayA.path, NULL, CGPointMake(155.0, 35.0), false) ||
+                CGPathContainsPoint(overlayA.path, NULL, CGPointMake(305.0, 33.0), false) ||
+                !CGPathContainsPoint(overlayA.path, NULL, CGPointMake(309.5, 33.0), false) ||
                 !CGPathContainsPoint(overlayA.path, NULL, CGPointMake(-0.8, 32.8), false) ||
                 CGPathContainsPoint(overlayA.path, NULL, CGPointMake(-6.4, 38.4), false) ||
                 !CGPathContainsPoint(overlayA.path, NULL, CGPointMake(310.8, 32.8), false) ||
                 CGPathContainsPoint(overlayA.path, NULL, CGPointMake(316.4, 38.4), false) ||
-                CGPathContainsPoint(overlayA.path, NULL, CGPointMake(1.0, 68.5), false)) {
-                fprintf(stderr, "FAIL: flipped unified overlayA path geometry wrong\n");
+                CGPathContainsPoint(overlayA.path, NULL, CGPointMake(0.5, 68.5), false)) {
+                fprintf(stderr, "FAIL: flipped ear-only overlayA path geometry wrong\n");
                 return 1;
             }
 
@@ -568,16 +572,18 @@ int main(void) {
             }
             CGFloat topU = pillUnflipped.bounds.size.height;
             if (!overlayU || !overlayU.path ||
-                !CGPathContainsPoint(overlayU.path, NULL, CGPointMake(100.0, topU - 1.0), false) ||
+                CGPathContainsPoint(overlayU.path, NULL, CGPointMake(100.0, topU - 1.0), false) ||
+                !CGPathContainsPoint(overlayU.path, NULL, CGPointMake(0.5, topU - 1.0), false) ||
+                !CGPathContainsPoint(overlayU.path, NULL, CGPointMake(199.5, topU - 1.0), false) ||
                 !CGPathContainsPoint(overlayU.path, NULL, CGPointMake(-0.8, topU - 0.8), false) ||
                 CGPathContainsPoint(overlayU.path, NULL, CGPointMake(-6.4, topU - 6.4), false) ||
                 !CGPathContainsPoint(overlayU.path, NULL, CGPointMake(200.8, topU - 0.8), false) ||
                 CGPathContainsPoint(overlayU.path, NULL, CGPointMake(206.4, topU - 6.4), false)) {
-                fprintf(stderr, "FAIL: unflipped unified overlay path orientation wrong\n");
+                fprintf(stderr, "FAIL: unflipped ear-only overlay path orientation wrong\n");
                 return 1;
             }
 
-            // Inserting a pill into a metaball container via insertSublayer:atIndex: must upgrade bleed and attach unified overlay.
+            // Inserting a pill into a metaball container via insertSublayer:atIndex: must upgrade bleed and attach ear overlay.
             CALayer *metaC = [[gatedCls alloc] init];
             metaC.name = @"SimpleViewDisplayItem-META-C";
             metaC.filters = @[alphaFilter];
@@ -591,7 +597,7 @@ int main(void) {
             [metaC insertSublayer:pillC atIndex:0];
             if (fabs(pillC.position.y - (-32.0)) > 0.001 || fabs(pillC.bounds.size.height - 69.59) > 0.001 ||
                 pillC.sublayers.count != 1 || pillC.masksToBounds) {
-                fprintf(stderr, "FAIL: insertSublayer:atIndex: failed bleed/unified overlay attach (y=%.2f h=%.2f subs=%lu mask=%d)\n",
+                fprintf(stderr, "FAIL: insertSublayer:atIndex: failed bleed/ear overlay attach (y=%.2f h=%.2f subs=%lu mask=%d)\n",
                         pillC.position.y, pillC.bounds.size.height, (unsigned long)pillC.sublayers.count, pillC.masksToBounds);
                 return 1;
             }
@@ -609,12 +615,31 @@ int main(void) {
             NIConfig noEars = enabled;
             noEars.earRadius = 0.0;
             NIUpdateCornerConfig(noEars, log);
-            bboxA = CGPathGetBoundingBox(overlayA.path);
-            if (overlayA.hidden || fabs(bboxA.origin.x - 0.0) > 0.05 || fabs(CGRectGetMaxX(bboxA) - 410.0) > 0.05 || !metaPillA.masksToBounds) {
-                fprintf(stderr, "FAIL: live reload earRadius=0 should keep flat top fill [0..410] without ears and restore masksToBounds=YES (x=[%.2f..%.2f] hid=%d mask=%d)\n",
-                        bboxA.origin.x, CGRectGetMaxX(bboxA), overlayA.hidden, metaPillA.masksToBounds);
+            if (!overlayA.hidden || !metaPillA.masksToBounds ||
+                metaPillA.maskedCorners != expectedFlippedBottom ||
+                fabs(metaPillA.position.y - (-32.0)) > 0.001) {
+                fprintf(stderr, "FAIL: live reload earRadius=0 should hide overlay, restore masksToBounds=YES, and keep native maskedCorners squaring (hid=%d mask=%d mc=0x%lx y=%.2f)\n",
+                        overlayA.hidden, metaPillA.masksToBounds, (unsigned long)metaPillA.maskedCorners, metaPillA.position.y);
                 return 1;
             }
+            // Fresh pill added while earRadius=0 & matchCornerRadius=NO must square via maskedCorners without attaching an overlay.
+            CALayer *pillNoEars = [[gatedCls alloc] init];
+            pillNoEars.name = @"SimpleViewDisplayItem-NO-EARS";
+            pillNoEars.anchorPoint = CGPointZero;
+            pillNoEars.cornerCurve = @"id1";
+            pillNoEars.cornerRadius = 18.55;
+            pillNoEars.position = CGPointMake(751.3, 0.5);
+            pillNoEars.bounds = CGRectMake(0, 0, 207.4, 37.1);
+            [metaC addSublayer:pillNoEars];
+            if (pillNoEars.maskedCorners != expectedFlippedBottom ||
+                fabs(pillNoEars.position.y - (-32.0)) > 0.001 ||
+                pillNoEars.sublayers.count != 0) {
+                fprintf(stderr, "FAIL: pill added with ears disabled should square natively with 0 overlay sublayers (mc=0x%lx y=%.2f subs=%lu)\n",
+                        (unsigned long)pillNoEars.maskedCorners, pillNoEars.position.y,
+                        (unsigned long)pillNoEars.sublayers.count);
+                return 1;
+            }
+            [pillNoEars removeFromSuperlayer];
             NIConfig squareOff = enabled;
             squareOff.squareTopCorners = NO;
             NIUpdateCornerConfig(squareOff, log);
@@ -838,12 +863,15 @@ int main(void) {
                 fprintf(stderr, "FAIL: opaque detachedPill should show detOv\n");
                 return 1;
             }
-            // Test 15a: With cr==0 on compact 38.1x37.5 circle, overlay fillDepth must cover full top half (>= 18 pt),
-            // preventing the mushroom/keyhole pinch artifact.
+            // Test 15a: With cr==0 on compact 38.1x37.5 circle, top corners are squared directly via
+            // maskedCorners + metaball bleed, while detOv draws only the concave ears (no center fill-in).
             CGRect zeroCRBox = CGPathGetBoundingBox(detOv.path);
-            if (CGRectGetMaxY(zeroCRBox) < 32.0 + 18.0) {
-                fprintf(stderr, "FAIL: cr==0 detached circle fillDepth too shallow (maxY=%.2f, expected >= 50.0)\n",
-                        CGRectGetMaxY(zeroCRBox));
+            if (detachedPill.maskedCorners != expectedFlippedBottom ||
+                CGPathContainsPoint(detOv.path, NULL, CGPointMake(19.0, 35.0), false) ||
+                fabs(CGRectGetMaxX(zeroCRBox) - (38.1 + 16.0)) > 0.05 ||
+                fabs(CGRectGetMaxY(zeroCRBox) - (32.0 + 16.0)) > 0.05) {
+                fprintf(stderr, "FAIL: cr==0 detached circle should use native maskedCorners + ear-only overlay (mc=0x%lx maxX=%.2f maxY=%.2f)\n",
+                        (unsigned long)detachedPill.maskedCorners, CGRectGetMaxX(zeroCRBox), CGRectGetMaxY(zeroCRBox));
                 return 1;
             }
             // Test 15b: Re-applying already-docked bounds height must NOT double-shift height (+32 twice).
@@ -958,10 +986,9 @@ int main(void) {
                 metaPillA.position = CGPointMake(hwNotchLeft, 0.5);
                 metaPillA.bounds = CGRectMake(0, 0, hwNotchW - 0.6, hwNotchH);
                 metaPillA.cornerRadius = 18.55;
-                CGRect idleBox = CGPathGetBoundingBox(overlayA.path);
-                if (fabs(idleBox.origin.x - 0.0) > 0.05 || fabs(CGRectGetMaxX(idleBox) - (hwNotchW - 0.6)) > 0.05) {
-                    fprintf(stderr, "FAIL: idle hardware-notch pill should have NO software ears (x=[%.2f..%.2f] expected [0..%.2f])\n",
-                            idleBox.origin.x, CGRectGetMaxX(idleBox), hwNotchW - 0.6);
+                if (!overlayA.hidden || metaPillA.maskedCorners != expectedFlippedBottom) {
+                    fprintf(stderr, "FAIL: idle hardware-notch pill should hide ear overlay and keep native maskedCorners (hid=%d mc=0x%lx)\n",
+                            overlayA.hidden, (unsigned long)metaPillA.maskedCorners);
                     return 1;
                 }
                 metaPillA.position = savedPos;
@@ -1190,6 +1217,308 @@ int main(void) {
             remPM(pillC2, remPMSel, posPMC2);
             [metaSwap removeFromSuperlayer];
             NIUpdateCornerConfig(enabled, log);
+        }
+
+        // 19. CenterHUDCampoZoneBackgroundViewComponent CASDFElementLayer top-bleed (strictly scoped).
+        Class sdfElemCls = NSClassFromString(@"CASDFElementLayer");
+        if (sdfElemCls) {
+            // 19a: Mock CenterHUDCampoZoneBackgroundViewComponent layer tree:
+            // flippedRoot -> sdfElementsContainer -> primaryOrb(ap=0.5,0.5) -> primarySDFElement(CASDFElementLayer)
+            CALayer *campoRoot = [CALayer layer];
+            campoRoot.geometryFlipped = YES;
+            campoRoot.bounds = CGRectMake(0.0, 0.0, 1728.0, 1117.0);
+
+            CALayer *sdfContainer = [CALayer layer];
+            sdfContainer.name = @"SimpleViewDisplayItem-SDFCONTAINER";
+            sdfContainer.bounds = CGRectMake(0.0, 0.0, 1728.0, 1117.0);
+            [campoRoot addSublayer:sdfContainer];
+
+            CALayer *primaryOrb = [CALayer layer];
+            primaryOrb.name = @"SimpleViewDisplayItem-PRIMARYORB";
+            primaryOrb.anchorPoint = CGPointMake(0.5, 0.5);
+            primaryOrb.position = CGPointMake(864.0, 0.0);
+            primaryOrb.bounds = CGRectMake(0.0, 0.0, 220.0, 110.0);
+            [sdfContainer addSublayer:primaryOrb];
+
+            CALayer *primarySDF = (CALayer *)[[sdfElemCls alloc] init];
+            primarySDF.name = @"SDFElementViewDisplayItem-PRIMARY";
+            primarySDF.anchorPoint = CGPointMake(0.5, 0.5);
+            primarySDF.cornerCurve = (CALayerCornerCurve)@"id1";
+            primarySDF.cornerRadius = 44.0;
+            [primaryOrb addSublayer:primarySDF];
+            primarySDF.position = CGPointMake(110.0, 55.0);
+            primarySDF.bounds = CGRectMake(0.0, 0.0, 220.0, 110.0);
+
+            // Expect +80 pt top bleed with bottom edge fixed at 55 + 0.5*110 = 110:
+            // bledH = 190, bledPosY = 55 - 0.5*80 = 15, top = 15 - 95 = -80, bottom = 15 + 95 = 110.
+            if (fabs(primarySDF.bounds.size.height - 190.0) > 0.05 ||
+                fabs(primarySDF.position.y - 15.0) > 0.05) {
+                fprintf(stderr, "FAIL 19a: primarySDF apY=0.5 bleed wrong (posY=%.2f h=%.2f, want 15.0/190.0)\n",
+                        primarySDF.position.y, primarySDF.bounds.size.height);
+                return 1;
+            }
+            CGFloat pBottom = primarySDF.position.y + (1.0 - primarySDF.anchorPoint.y) * primarySDF.bounds.size.height;
+            CGFloat pTop = primarySDF.position.y - primarySDF.anchorPoint.y * primarySDF.bounds.size.height;
+            if (fabs(pBottom - 110.0) > 0.05 || fabs(pTop - (-80.0)) > 0.05) {
+                fprintf(stderr, "FAIL 19a: primarySDF edges wrong (top=%.2f bottom=%.2f, want -80/110)\n", pTop, pBottom);
+                return 1;
+            }
+            if (primarySDF.maskedCorners != allCorners || primarySDF.sublayers.count != 0) {
+                fprintf(stderr, "FAIL 19a: primarySDF must keep native maskedCorners and zero overlays (mc=0x%lx subs=%lu)\n",
+                        (unsigned long)primarySDF.maskedCorners, (unsigned long)primarySDF.sublayers.count);
+                return 1;
+            }
+
+            // Expand by exact +80 pt (110 -> 190, rawPosY 55 -> 95) and shrink back (190 -> 110, rawPosY 95 -> 55):
+            // ensures no lastBledHeight/lastBledPosY aliasing!
+            primarySDF.position = CGPointMake(110.0, 95.0);
+            primarySDF.bounds = CGRectMake(0.0, 0.0, 260.0, 190.0);
+            if (fabs(primarySDF.position.y - 55.0) > 0.05 || fabs(primarySDF.bounds.size.height - 270.0) > 0.05) {
+                fprintf(stderr, "FAIL 19a: primarySDF +80 expand aliased (posY=%.2f h=%.2f, want 55.0/270.0)\n",
+                        primarySDF.position.y, primarySDF.bounds.size.height);
+                return 1;
+            }
+            primarySDF.position = CGPointMake(110.0, 55.0);
+            primarySDF.bounds = CGRectMake(0.0, 0.0, 220.0, 110.0);
+            if (fabs(primarySDF.position.y - 15.0) > 0.05 || fabs(primarySDF.bounds.size.height - 190.0) > 0.05) {
+                fprintf(stderr, "FAIL 19a: primarySDF -80 shrink aliased (posY=%.2f h=%.2f, want 15.0/190.0)\n",
+                        primarySDF.position.y, primarySDF.bounds.size.height);
+                return 1;
+            }
+
+            // Test apY = 0.0 and bounds-before-position order on secondarySDFElement:
+            CALayer *secondarySDF = (CALayer *)[[sdfElemCls alloc] init];
+            secondarySDF.name = @"SDFElementViewDisplayItem-SECONDARY";
+            secondarySDF.anchorPoint = CGPointMake(0.5, 0.0);
+            [primaryOrb addSublayer:secondarySDF];
+            secondarySDF.bounds = CGRectMake(0.0, 0.0, 180.0, 90.0);
+            secondarySDF.position = CGPointMake(90.0, 2.0);
+            if (fabs(secondarySDF.bounds.size.height - 170.0) > 0.05 ||
+                fabs(secondarySDF.position.y - (-78.0)) > 0.05) {
+                fprintf(stderr, "FAIL 19a: secondarySDF apY=0.0 wrong (posY=%.2f h=%.2f, want -78.0/170.0)\n",
+                        secondarySDF.position.y, secondarySDF.bounds.size.height);
+                return 1;
+            }
+
+            // Collapsing to 0x0 must unbleed cleanly instead of leaving a 0x80 ghost orb:
+            secondarySDF.bounds = CGRectZero;
+            if (fabs(secondarySDF.bounds.size.height - 0.0) > 0.05 ||
+                fabs(secondarySDF.position.y - 2.0) > 0.05) {
+                fprintf(stderr, "FAIL 19a: secondarySDF collapse did not unbleed (posY=%.2f h=%.2f, want 2.0/0.0)\n",
+                        secondarySDF.position.y, secondarySDF.bounds.size.height);
+                return 1;
+            }
+
+            // 19b: Flipped NSView backed by CASDFElementLayer inside full-screen Center HUD window.
+            Class flippedCampoCls = NSClassFromString(@"TestFlippedPillView");
+            NSView *campoHostView = [[flippedCampoCls alloc] initWithFrame:NSMakeRect(0.0, 0.0, 1728.0, 1117.0)];
+            campoHostView.wantsLayer = YES;
+            [hudWin.contentView addSubview:campoHostView];
+
+            NSView *campoOrbView = [[flippedCampoCls alloc] initWithFrame:NSZeroRect];
+            CALayer *viewSDFLayer = (CALayer *)[[sdfElemCls alloc] init];
+            viewSDFLayer.name = @"SDFElementViewDisplayItem-VIEW";
+            campoOrbView.layer = viewSDFLayer;
+            campoOrbView.wantsLayer = YES;
+            [campoHostView addSubview:campoOrbView];
+
+            campoOrbView.frame = NSMakeRect(754.0, 0.0, 220.0, 110.0);
+            if (fabs(campoOrbView.frame.origin.y - (-80.0)) > 0.05 ||
+                fabs(campoOrbView.frame.size.height - 190.0) > 0.05 ||
+                fabs(viewSDFLayer.bounds.size.height - 190.0) > 0.05) {
+                fprintf(stderr, "FAIL 19b: flipped NSView Campo SDF bleed wrong (frame=(%.1f,%.1f,%.1f,%.1f) layerH=%.1f)\n",
+                        campoOrbView.frame.origin.x, campoOrbView.frame.origin.y,
+                        campoOrbView.frame.size.width, campoOrbView.frame.size.height,
+                        viewSDFLayer.bounds.size.height);
+                return 1;
+            }
+            campoOrbView.frame = NSMakeRect(744.0, 4.0, 240.0, 120.0);
+            if (fabs(campoOrbView.frame.origin.y - (-76.0)) > 0.05 ||
+                fabs(campoOrbView.frame.size.height - 200.0) > 0.05) {
+                fprintf(stderr, "FAIL 19b: flipped NSView Campo SDF update wrong (y=%.1f h=%.1f, want -76/200)\n",
+                        campoOrbView.frame.origin.y, campoOrbView.frame.size.height);
+                return 1;
+            }
+
+            // 19c: CAPresentationModifier (non-additive shifted, additive untouched, initial-attach double-bleed guard).
+            Class pmCls2 = NSClassFromString(@"CAPresentationModifier");
+            if (pmCls2) {
+                SEL initPMSel = NSSelectorFromString(@"initWithKeyPath:initialValue:additive:");
+                SEL addPMSel = NSSelectorFromString(@"addPresentationModifier:");
+                SEL remPMSel = NSSelectorFromString(@"removePresentationModifier:");
+                SEL valSel = @selector(value);
+                SEL setValSel = @selector(setValue:);
+                SEL setValVelSel = NSSelectorFromString(@"setValue:velocity:");
+
+                id (*initPM)(id, SEL, NSString *, id, BOOL) = (id (*)(id, SEL, NSString *, id, BOOL))[pmCls2 instanceMethodForSelector:initPMSel];
+                void (*addPM)(id, SEL, id) = (void (*)(id, SEL, id))[CALayer instanceMethodForSelector:addPMSel];
+                void (*remPM)(id, SEL, id) = (void (*)(id, SEL, id))[CALayer instanceMethodForSelector:remPMSel];
+                id (*getVal)(id, SEL) = (id (*)(id, SEL))[pmCls2 instanceMethodForSelector:valSel];
+                void (*setVal)(id, SEL, id) = (void (*)(id, SEL, id))[pmCls2 instanceMethodForSelector:setValSel];
+                void (*setValVel)(id, SEL, id, id) = (void (*)(id, SEL, id, id))[pmCls2 instanceMethodForSelector:setValVelSel];
+
+                CALayer *pmSDF = (CALayer *)[[sdfElemCls alloc] init];
+                pmSDF.name = @"SDFElementViewDisplayItem-PM";
+                pmSDF.anchorPoint = CGPointMake(0.5, 0.5);
+                [primaryOrb addSublayer:pmSDF];
+                pmSDF.position = CGPointMake(110.0, 55.0);
+                pmSDF.bounds = CGRectMake(0.0, 0.0, 220.0, 110.0); // bled -> posY=15, h=190
+
+                // Initial-attach double-bleed guard: PM initialized from already-bled model values must NOT bleed twice.
+                CGPoint bledModelPos = pmSDF.position;
+                CGRect bledModelBounds = pmSDF.bounds;
+                id posPM = initPM([pmCls2 alloc], initPMSel, @"position",
+                                  [NSValue valueWithBytes:&bledModelPos objCType:@encode(CGPoint)], NO);
+                id boundsPM = initPM([pmCls2 alloc], initPMSel, @"bounds",
+                                     [NSValue valueWithBytes:&bledModelBounds objCType:@encode(CGRect)], NO);
+                CGPoint springDelta = CGPointMake(0.0, 12.0);
+                id addPosPM = initPM([pmCls2 alloc], initPMSel, @"position",
+                                     [NSValue valueWithBytes:&springDelta objCType:@encode(CGPoint)], YES);
+                addPM(pmSDF, addPMSel, posPM);
+                addPM(pmSDF, addPMSel, boundsPM);
+                addPM(pmSDF, addPMSel, addPosPM);
+
+                CGPoint gotPos = CGPointZero;
+                [(NSValue *)getVal(posPM, valSel) getValue:&gotPos size:sizeof(gotPos)];
+                CGRect gotBounds = CGRectZero;
+                [(NSValue *)getVal(boundsPM, valSel) getValue:&gotBounds size:sizeof(gotBounds)];
+                CGPoint gotAdd = CGPointZero;
+                [(NSValue *)getVal(addPosPM, valSel) getValue:&gotAdd size:sizeof(gotAdd)];
+                if (fabs(gotPos.y - 15.0) > 0.05 || fabs(gotBounds.size.height - 190.0) > 0.05 ||
+                    fabs(gotAdd.y - 12.0) > 0.05) {
+                    fprintf(stderr, "FAIL 19c: Campo PM initial attach wrong (posY=%.2f h=%.2f addY=%.2f, want 15/190/12)\n",
+                            gotPos.y, gotBounds.size.height, gotAdd.y);
+                    return 1;
+                }
+
+                // Live setValue: and setValue:velocity: updates shift cleanly.
+                CGPoint nextRawPos = CGPointMake(110.0, 70.0);
+                CGPoint vel = CGPointMake(0.0, 120.0);
+                setValVel(posPM, setValVelSel,
+                          [NSValue valueWithBytes:&nextRawPos objCType:@encode(CGPoint)],
+                          [NSValue valueWithBytes:&vel objCType:@encode(CGPoint)]);
+                CGRect nextRawBounds = CGRectMake(0.0, 0.0, 260.0, 140.0);
+                setVal(boundsPM, setValSel, [NSValue valueWithBytes:&nextRawBounds objCType:@encode(CGRect)]);
+                [(NSValue *)getVal(posPM, valSel) getValue:&gotPos size:sizeof(gotPos)];
+                [(NSValue *)getVal(boundsPM, valSel) getValue:&gotBounds size:sizeof(gotBounds)];
+                if (fabs(gotPos.y - 30.0) > 0.05 || fabs(gotBounds.size.height - 220.0) > 0.05) {
+                    fprintf(stderr, "FAIL 19c: Campo PM live update wrong (posY=%.2f h=%.2f, want 30/220)\n",
+                            gotPos.y, gotBounds.size.height);
+                    return 1;
+                }
+
+                // 19e: Live toggle squareTopCorners OFF restores exact raw model, NSView.frame, and PM values!
+                NIConfig disabledCampo = enabled;
+                disabledCampo.squareTopCorners = NO;
+                NIUpdateCornerConfig(disabledCampo, log);
+
+                [(NSValue *)getVal(posPM, valSel) getValue:&gotPos size:sizeof(gotPos)];
+                [(NSValue *)getVal(boundsPM, valSel) getValue:&gotBounds size:sizeof(gotBounds)];
+                if (fabs(primarySDF.position.y - 55.0) > 0.05 || fabs(primarySDF.bounds.size.height - 110.0) > 0.05 ||
+                    fabs(campoOrbView.frame.origin.y - 4.0) > 0.05 || fabs(campoOrbView.frame.size.height - 120.0) > 0.05 ||
+                    fabs(pmSDF.position.y - 55.0) > 0.05 || fabs(pmSDF.bounds.size.height - 110.0) > 0.05 ||
+                    fabs(gotPos.y - 70.0) > 0.05 || fabs(gotBounds.size.height - 140.0) > 0.05) {
+                    fprintf(stderr, "FAIL 19e: Campo live-reload OFF did not restore exact raw values (prim=%.1f/%.1f view=%.1f/%.1f pmModel=%.1f/%.1f pmVal=%.1f/%.1f)\n",
+                            primarySDF.position.y, primarySDF.bounds.size.height,
+                            campoOrbView.frame.origin.y, campoOrbView.frame.size.height,
+                            pmSDF.position.y, pmSDF.bounds.size.height,
+                            gotPos.y, gotBounds.size.height);
+                    return 1;
+                }
+
+                // Live toggle back ON re-applies exact +80 bleed across model, NSView, and PMs!
+                NIUpdateCornerConfig(enabled, log);
+                [(NSValue *)getVal(posPM, valSel) getValue:&gotPos size:sizeof(gotPos)];
+                [(NSValue *)getVal(boundsPM, valSel) getValue:&gotBounds size:sizeof(gotBounds)];
+                if (fabs(primarySDF.position.y - 15.0) > 0.05 || fabs(primarySDF.bounds.size.height - 190.0) > 0.05 ||
+                    fabs(campoOrbView.frame.origin.y - (-76.0)) > 0.05 || fabs(campoOrbView.frame.size.height - 200.0) > 0.05 ||
+                    fabs(gotPos.y - 30.0) > 0.05 || fabs(gotBounds.size.height - 220.0) > 0.05) {
+                    fprintf(stderr, "FAIL 19e: Campo live-reload ON did not re-apply bleed (prim=%.1f/%.1f view=%.1f/%.1f pmVal=%.1f/%.1f)\n",
+                            primarySDF.position.y, primarySDF.bounds.size.height,
+                            campoOrbView.frame.origin.y, campoOrbView.frame.size.height,
+                            gotPos.y, gotBounds.size.height);
+                    return 1;
+                }
+
+                remPM(pmSDF, remPMSel, posPM);
+                remPM(pmSDF, remPMSel, boundsPM);
+                remPM(pmSDF, remPMSel, addPosPM);
+            }
+
+            // 19d: CABasicAnimation on Campo CASDFElementLayer (non-additive shifted, additive untouched).
+            CABasicAnimation *nonAddPosAnim = [CABasicAnimation animationWithKeyPath:@"position"];
+            CGPoint fromP = CGPointMake(110.0, 55.0), toP = CGPointMake(110.0, 75.0);
+            nonAddPosAnim.fromValue = [NSValue valueWithBytes:&fromP objCType:@encode(CGPoint)];
+            nonAddPosAnim.toValue = [NSValue valueWithBytes:&toP objCType:@encode(CGPoint)];
+            [primarySDF addAnimation:nonAddPosAnim forKey:@"campoPos"];
+            CABasicAnimation *storedPosAnim = (CABasicAnimation *)[primarySDF animationForKey:@"campoPos"];
+            CGPoint storedFromP = CGPointZero, storedToP = CGPointZero;
+            [(NSValue *)storedPosAnim.fromValue getValue:&storedFromP size:sizeof(storedFromP)];
+            [(NSValue *)storedPosAnim.toValue getValue:&storedToP size:sizeof(storedToP)];
+            if (fabs(storedFromP.y - 15.0) > 0.05 || fabs(storedToP.y - 35.0) > 0.05) {
+                fprintf(stderr, "FAIL 19d: Campo non-additive position anim wrong (fromY=%.2f toY=%.2f, want 15/35)\n",
+                        storedFromP.y, storedToP.y);
+                return 1;
+            }
+            CABasicAnimation *addPosAnim = [CABasicAnimation animationWithKeyPath:@"position.y"];
+            addPosAnim.additive = YES;
+            addPosAnim.fromValue = @(14.0);
+            addPosAnim.toValue = @(0.0);
+            [primarySDF addAnimation:addPosAnim forKey:@"campoAddPos"];
+            CABasicAnimation *storedAddAnim = (CABasicAnimation *)[primarySDF animationForKey:@"campoAddPos"];
+            if (fabs([storedAddAnim.fromValue doubleValue] - 14.0) > 0.05) {
+                fprintf(stderr, "FAIL 19d: Campo additive position anim must remain untouched (from=%.2f)\n",
+                        [storedAddAnim.fromValue doubleValue]);
+                return 1;
+            }
+            [primarySDF removeAllAnimations];
+
+            // 19f: Strict scoping negative checks.
+            CALayer *otherSDF = (CALayer *)[[sdfElemCls alloc] init];
+            otherSDF.name = @"SpotlightOrbSDF";
+            otherSDF.anchorPoint = CGPointMake(0.5, 0.5);
+            [primaryOrb addSublayer:otherSDF];
+            otherSDF.position = CGPointMake(110.0, 55.0);
+            otherSDF.bounds = CGRectMake(0.0, 0.0, 220.0, 110.0);
+            if (fabs(otherSDF.position.y - 55.0) > 0.05 || fabs(otherSDF.bounds.size.height - 110.0) > 0.05) {
+                fprintf(stderr, "FAIL 19f: non-Campo CASDFElementLayer was modified (posY=%.2f h=%.2f)\n",
+                        otherSDF.position.y, otherSDF.bounds.size.height);
+                return 1;
+            }
+
+            CALayer *plainNamedLayer = [CALayer layer];
+            plainNamedLayer.name = @"SDFElementViewDisplayItem-NOTSDF";
+            plainNamedLayer.anchorPoint = CGPointMake(0.5, 0.5);
+            [primaryOrb addSublayer:plainNamedLayer];
+            plainNamedLayer.position = CGPointMake(110.0, 55.0);
+            plainNamedLayer.bounds = CGRectMake(0.0, 0.0, 220.0, 110.0);
+            if (fabs(plainNamedLayer.position.y - 55.0) > 0.05 || fabs(plainNamedLayer.bounds.size.height - 110.0) > 0.05) {
+                fprintf(stderr, "FAIL 19f: plain CALayer with SDFElement prefix was modified (posY=%.2f h=%.2f)\n",
+                        plainNamedLayer.position.y, plainNamedLayer.bounds.size.height);
+                return 1;
+            }
+
+            // CASDFElementLayer in short menu-bar window (height <= 100) must NOT be modified.
+            NSWindow *shortWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(0.0, 1079.0, 1728.0, 38.0)
+                                                             styleMask:NSWindowStyleMaskBorderless
+                                                               backing:NSBackingStoreBuffered
+                                                                 defer:NO];
+            NSView *shortHost = [[flippedCampoCls alloc] initWithFrame:NSMakeRect(0.0, 0.0, 1728.0, 38.0)];
+            shortHost.wantsLayer = YES;
+            shortWin.contentView = shortHost;
+            NSView *shortSDFView = [[flippedCampoCls alloc] initWithFrame:NSZeroRect];
+            CALayer *shortSDFLayer = (CALayer *)[[sdfElemCls alloc] init];
+            shortSDFLayer.name = @"SDFElementViewDisplayItem-MENUBAR";
+            shortSDFView.layer = shortSDFLayer;
+            shortSDFView.wantsLayer = YES;
+            [shortHost addSubview:shortSDFView];
+            shortSDFView.frame = NSMakeRect(10.0, 0.0, 100.0, 38.0);
+            if (fabs(shortSDFView.frame.origin.y - 0.0) > 0.05 || fabs(shortSDFView.frame.size.height - 38.0) > 0.05) {
+                fprintf(stderr, "FAIL 19f: short menu-bar window CASDFElementLayer was modified (y=%.2f h=%.2f)\n",
+                        shortSDFView.frame.origin.y, shortSDFView.frame.size.height);
+                return 1;
+            }
+            [campoHostView removeFromSuperview];
         }
 
         printf("CornerHooks fixture passed (flipped=0x%lx unflipped=0x%lx regular=0x%lx menuItem=0x%lx dockY=%.1f dockH=%.2f eventH=%.2f hudWinH=%.1f)\n",

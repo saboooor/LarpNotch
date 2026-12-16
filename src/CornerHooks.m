@@ -84,6 +84,25 @@ typedef void (*WinSetFrameDisplayAnimateIMP)(NSWindow *, SEL, NSRect, BOOL, BOOL
 @implementation NILayerPMState
 @end
 
+@interface NICampoSDFState : NSObject {
+@public
+    __weak NSView *hostView;
+    BOOL modelBled;
+    BOOL viewBled;
+    CGFloat bleed;
+    CGFloat appliedPosDelta;
+    CGFloat lastBledPosY;
+    CGFloat lastBledHeight;
+    BOOL hasRawPMPosY;
+    CGFloat rawPMPosY;
+    BOOL hasRawPMHeight;
+    CGFloat rawPMHeight;
+}
+@end
+
+@implementation NICampoSDFState
+@end
+
 static SetCurveIMP origSetCornerCurve;
 static SetRadiusIMP origSetCornerRadius;
 static SetMaskedCornersIMP origSetMaskedCorners;
@@ -114,12 +133,14 @@ static BOOL squareTopCornersEnabled;
 static BOOL floatingBubblesEnabled;
 static BOOL matchCornerRadiusEnabled;
 static CGFloat configuredEarRadius;
+static Class sdfElementLayerClass;
 static NSHashTable<CALayer *> *trackedLayers;
 static NSHashTable<NSWindow *> *trackedWindows;
 static atomic_bool installed;
 static atomic_bool loggedMatch;
 static atomic_bool loggedDock;
 static atomic_bool loggedMetaball;
+static atomic_bool loggedCampoSDF;
 static atomic_bool loggedFloatingBlur;
 static atomic_bool loggedOverlay;
 static atomic_bool loggedWindow;
@@ -130,6 +151,7 @@ static const void *const kSavedOrigYKey = &kSavedOrigYKey;
 static const void *const kViewDockedKey = &kViewDockedKey;
 static const void *const kPMBindingKey = &kPMBindingKey;
 static const void *const kPMStateKey = &kPMStateKey;
+static const void *const kCampoSDFStateKey = &kCampoSDFStateKey;
 static const void *const kMetaballContainerKey = &kMetaballContainerKey;
 static const void *const kOriginalMergeBlur = &kOriginalMergeBlur;
 static const void *const kTopOverlayKey = &kTopOverlayKey;
@@ -147,10 +169,16 @@ static _Thread_local BOOL inPMSetValue;
 // For pill layers inside MenuBarCore's gaussianBlur+alphaThreshold metaball container, extend
 // 32.0 pt above y=0 (clipped at CG Y = -1.0 by NSNextStepFrame after filtering) so the blur
 // kernel never rounds top corners or erodes a gap at the top edge during split/morph states.
+// For CenterHUDCampoZoneBackgroundViewComponent's CASDFElementLayer orbs (portaled into
+// CampoGlassComponent's 4 CASDFLayer glass passes), CASDFElementLayer ignores maskedCorners and
+// 90-degree setCornerRadii: distorts top glass highlights/refraction; bleed 80.0 pt above y=0
+// (covering continuous id1 squircle shoulders up to cr=50 pt) so the top curve sits off-screen
+// flush with the bezel while bottom and side glass refraction stay completely intact.
 // In split mode, preserve at least kSplitEarMinGap pt between adjacent pills so facing ears
 // never overlap or fuse across the metaball channel.
 static const CGFloat kWindowTopExtension = 1.0;
 static const CGFloat kMetaballTopBleed = 32.0;
+static const CGFloat kCampoSDFTopBleed = 80.0;
 static const CGFloat kSplitEarMinGap = 8.0;
 
 static void trackLayer(CALayer *layer) {
@@ -826,16 +854,14 @@ static CACornerMask bottomCornersForLayer(CALayer *layer, BOOL *outContentsFlipp
         : (kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner);
 }
 
-static CGPathRef createUnifiedTopOverlayPath(CGFloat w, CGFloat h, CGFloat cr,
-                                             CGFloat leftEarRadius, CGFloat rightEarRadius,
-                                             CGFloat screenTopY, BOOL flipped) {
+static CGPathRef createConcaveEarsPath(CGFloat w, CGFloat h, CGFloat cr,
+                                       CGFloat leftEarRadius, CGFloat rightEarRadius,
+                                       CGFloat screenTopY, BOOL flipped) {
     if (w <= 0.0 || h <= 0.0) return NULL;
 
     // Visible height below the screen top edge (excluding any above-screen metaball bleed).
     CGFloat visibleH = flipped ? fmax(0.0, h - screenTopY) : h;
-    // Clamp depth so the top-corner fill and concave ears never encroach on the pill's bottom rounded corners.
-    // Cover the full top continuous-squircle shoulder (~1.55 * cr, clamped to visibleH/2) and fall back
-    // to visibleH/2 (up to 24 pt) when cr == 0 so compact circles never pinch beneath a thin top hat.
+    // Clamp ear depth so concave ears never encroach on the pill's bottom rounded corners.
     CGFloat halfH = visibleH * 0.5;
     CGFloat maxSafeDepth = (cr > 0.0 && visibleH > cr) ? (visibleH - cr) : halfH;
     if (maxSafeDepth < 0.0) maxSafeDepth = 0.0;
@@ -843,15 +869,16 @@ static CGPathRef createUnifiedTopOverlayPath(CGFloat w, CGFloat h, CGFloat cr,
 
     CGFloat rL = (leftEarRadius > 0.0) ? fmin(leftEarRadius, maxEar) : 0.0;
     CGFloat rR = (rightEarRadius > 0.0) ? fmin(rightEarRadius, maxEar) : 0.0;
-    CGFloat maxR = fmax(rL, rR);
-    CGFloat cornerCover = (cr > 0.0) ? fmin(cr * 1.55, halfH) : fmin(halfH, 24.0);
-    CGFloat desiredFill = fmax(maxR, cornerCover);
-    CGFloat fillDepth = fmin(maxSafeDepth, desiredFill);
-    if (fillDepth < maxR) fillDepth = maxR;
+
+    // Tiny edge overlap into the pill's left/right vertical sides avoids subpixel anti-aliasing
+    // hairline seams between the natively square-topped pill (maskedCorners) and the ear fillets,
+    // without covering the pill's top interior. Zero-radius ears collapse to a degenerate edge
+    // segment so path element topology stays identical for CABasicAnimation interpolation.
+    CGFloat maxOverlap = fmin(1.0, w * 0.5);
+    CGFloat overlapL = (rL > 0.0) ? maxOverlap : 0.0;
+    CGFloat overlapR = (rR > 0.0) ? maxOverlap : 0.0;
 
     // Standard cubic Bezier quarter-circle handle constant: (4/3) * (sqrt(2) - 1).
-    // Using explicit cubic curves guarantees identical path topology across all widths and radii
-    // (including rL == 0 or rR == 0 in split mode) so CoreAnimation can smoothly spring-interpolate.
     static const CGFloat k = 0.5522847498307936;
     CGFloat krL = k * rL;
     CGFloat krR = k * rR;
@@ -863,51 +890,57 @@ static CGPathRef createUnifiedTopOverlayPath(CGFloat w, CGFloat h, CGFloat cr,
         // blur/threshold container never erodes the top bezel seam.
         CGFloat yTop = (screenTopY > 0.0) ? 0.0 : -kWindowTopExtension;
         CGFloat yScreenTop = screenTopY;
-        CGFloat yEarBottomR = yScreenTop + rR;
         CGFloat yEarBottomL = yScreenTop + rL;
-        CGFloat yFillBottom = yScreenTop + fillDepth;
+        CGFloat yEarBottomR = yScreenTop + rR;
 
-        CGPathMoveToPoint(p, NULL, -rL, yTop);
-        CGPathAddLineToPoint(p, NULL, w + rR, yTop);
-        CGPathAddLineToPoint(p, NULL, w + rR, yScreenTop);
-        // Right outward-curving concave quarter-circle ear: (w+rR, yScreenTop) -> (w, yEarBottomR)
-        CGPathAddCurveToPoint(p, NULL,
-                              w + rR - krR, yScreenTop,
-                              w, yEarBottomR - krR,
-                              w, yEarBottomR);
-        CGPathAddLineToPoint(p, NULL, w, yFillBottom);
-        CGPathAddLineToPoint(p, NULL, 0.0, yFillBottom);
-        CGPathAddLineToPoint(p, NULL, 0.0, yEarBottomL);
         // Left outward-curving concave quarter-circle ear: (0, yEarBottomL) -> (-rL, yScreenTop)
+        CGPathMoveToPoint(p, NULL, -rL, yTop);
+        CGPathAddLineToPoint(p, NULL, overlapL, yTop);
+        CGPathAddLineToPoint(p, NULL, overlapL, yEarBottomL);
+        CGPathAddLineToPoint(p, NULL, 0.0, yEarBottomL);
         CGPathAddCurveToPoint(p, NULL,
                               0.0, yEarBottomL - krL,
                               -rL + krL, yScreenTop,
                               -rL, yScreenTop);
         CGPathCloseSubpath(p);
+
+        // Right outward-curving concave quarter-circle ear: (w+rR, yScreenTop) -> (w, yEarBottomR)
+        CGPathMoveToPoint(p, NULL, w - overlapR, yTop);
+        CGPathAddLineToPoint(p, NULL, w + rR, yTop);
+        CGPathAddLineToPoint(p, NULL, w + rR, yScreenTop);
+        CGPathAddCurveToPoint(p, NULL,
+                              w + rR - krR, yScreenTop,
+                              w, yEarBottomR - krR,
+                              w, yEarBottomR);
+        CGPathAddLineToPoint(p, NULL, w - overlapR, yEarBottomR);
+        CGPathCloseSubpath(p);
     } else {
         // Non-flipped Y-up coordinates: y = h is top edge, yTop bleeds above top edge.
         CGFloat yScreenTop = h;
         CGFloat yTop = yScreenTop + kWindowTopExtension;
-        CGFloat yEarBottomR = yScreenTop - rR;
         CGFloat yEarBottomL = yScreenTop - rL;
-        CGFloat yFillBottom = yScreenTop - fillDepth;
+        CGFloat yEarBottomR = yScreenTop - rR;
 
-        CGPathMoveToPoint(p, NULL, -rL, yTop);
-        CGPathAddLineToPoint(p, NULL, w + rR, yTop);
-        CGPathAddLineToPoint(p, NULL, w + rR, yScreenTop);
-        // Right outward-curving concave quarter-circle ear: (w+rR, yScreenTop) -> (w, yEarBottomR)
-        CGPathAddCurveToPoint(p, NULL,
-                              w + rR - krR, yScreenTop,
-                              w, yEarBottomR + krR,
-                              w, yEarBottomR);
-        CGPathAddLineToPoint(p, NULL, w, yFillBottom);
-        CGPathAddLineToPoint(p, NULL, 0.0, yFillBottom);
-        CGPathAddLineToPoint(p, NULL, 0.0, yEarBottomL);
         // Left outward-curving concave quarter-circle ear: (0, yEarBottomL) -> (-rL, yScreenTop)
+        CGPathMoveToPoint(p, NULL, -rL, yTop);
+        CGPathAddLineToPoint(p, NULL, overlapL, yTop);
+        CGPathAddLineToPoint(p, NULL, overlapL, yEarBottomL);
+        CGPathAddLineToPoint(p, NULL, 0.0, yEarBottomL);
         CGPathAddCurveToPoint(p, NULL,
                               0.0, yEarBottomL + krL,
                               -rL + krL, yScreenTop,
                               -rL, yScreenTop);
+        CGPathCloseSubpath(p);
+
+        // Right outward-curving concave quarter-circle ear: (w+rR, yScreenTop) -> (w, yEarBottomR)
+        CGPathMoveToPoint(p, NULL, w - overlapR, yTop);
+        CGPathAddLineToPoint(p, NULL, w + rR, yTop);
+        CGPathAddLineToPoint(p, NULL, w + rR, yScreenTop);
+        CGPathAddCurveToPoint(p, NULL,
+                              w + rR - krR, yScreenTop,
+                              w, yEarBottomR + krR,
+                              w, yEarBottomR);
+        CGPathAddLineToPoint(p, NULL, w - overlapR, yEarBottomR);
         CGPathCloseSubpath(p);
     }
     return p;
@@ -1229,7 +1262,8 @@ static void syncTopOverlayGeometry(CALayer *pill, CGRect bounds, CGPoint pos,
 
     CGFloat width = bounds.size.width;
     CGFloat height = bounds.size.height;
-    BOOL active = squareTopCornersEnabled && isEarHostPillLayer(pill) && !floatSecondary;
+    BOOL active = squareTopCornersEnabled && earsEnabledForCurrentConfig() &&
+                  isEarHostPillLayer(pill) && !floatSecondary;
     if (!active) {
         origSetHidden(ov->overlay, @selector(setHidden:), YES);
         if (ov->clearedMasksToBounds) {
@@ -1239,18 +1273,13 @@ static void syncTopOverlayGeometry(CALayer *pill, CGRect bounds, CGPoint pos,
         return;
     }
 
-    // The metaball pill layer is a pure solid-black fill (contents == nil), so disabling
-    // masksToBounds preserves its rounded bottom corners while letting the unified top-fill +
-    // concave ear shape extend to [-leftR .. width+rightR] and inherit all native
-    // position/transform/opacity animations without clipping.
-    if (earsEnabledForCurrentConfig()) {
-        if (pill.masksToBounds) {
-            ov->clearedMasksToBounds = YES;
-            origSetMasksToBounds(pill, @selector(setMasksToBounds:), NO);
-        }
-    } else if (ov->clearedMasksToBounds) {
-        ov->clearedMasksToBounds = NO;
-        origSetMasksToBounds(pill, @selector(setMasksToBounds:), YES);
+    // The metaball pill layer is a pure solid-black fill (contents == nil) whose top corners are
+    // squared natively via maskedCorners + top bleed. Disabling masksToBounds preserves its rounded
+    // bottom corners while letting the concave ear subpaths extend to [-leftR .. width+rightR] and
+    // inherit all native position/transform/opacity animations without clipping.
+    if (pill.masksToBounds) {
+        ov->clearedMasksToBounds = YES;
+        origSetMasksToBounds(pill, @selector(setMasksToBounds:), NO);
     }
 
     if (ov->overlay.superlayer != pill)
@@ -1259,7 +1288,8 @@ static void syncTopOverlayGeometry(CALayer *pill, CGRect bounds, CGPoint pos,
     BOOL flipped = isLayerFlipped(pill);
     CGFloat screenTopY = flipped ? fmax(0.0, -pos.y) : height;
     BOOL docked = (savedTopShift(pill) > 0.0) || (flipped && pos.y <= -0.5);
-    BOOL shouldHide = (width < 1.0 || height < 1.0 || !docked || hidden || opacity <= 0.001f || !bgVisible);
+    BOOL hasEars = (leftR > 0.001 || rightR > 0.001);
+    BOOL shouldHide = (!hasEars || width < 1.0 || height < 1.0 || !docked || hidden || opacity <= 0.001f || !bgVisible);
 
     if (!shouldHide &&
         (ov->flipped != flipped ||
@@ -1280,7 +1310,7 @@ static void syncTopOverlayGeometry(CALayer *pill, CGRect bounds, CGPoint pos,
 
         origSetBounds(ov->overlay, @selector(setBounds:), CGRectMake(0.0, 0.0, width, height));
         origSetPosition(ov->overlay, @selector(setPosition:), CGPointZero);
-        CGPathRef path = createUnifiedTopOverlayPath(width, height, cr, leftR, rightR, screenTopY, flipped);
+        CGPathRef path = createConcaveEarsPath(width, height, cr, leftR, rightR, screenTopY, flipped);
         ov->overlay.path = path;
         if (path) CGPathRelease(path);
     }
@@ -1358,7 +1388,7 @@ static void syncSiblingTopOverlays(CALayer *pill) {
 }
 
 static BOOL ensureTopOverlayAttachmentForLayer(CALayer *pill) {
-    if (!pill || !squareTopCornersEnabled || !isEarHostPillLayer(pill))
+    if (!pill || !squareTopCornersEnabled || !earsEnabledForCurrentConfig() || !isEarHostPillLayer(pill))
         return NO;
 
     NITopOverlayAttachment *ov = objc_getAssociatedObject(pill, kTopOverlayKey);
@@ -1405,7 +1435,7 @@ static void syncTopOverlayForLayerWithSiblings(CALayer *pill, id updatedPM, id u
 }
 
 static void ensureAndSyncTopOverlayForLayer(CALayer *pill) {
-    if (!pill || !squareTopCornersEnabled || shouldFloatSecondaryLayer(pill)) {
+    if (!pill || !squareTopCornersEnabled || !earsEnabledForCurrentConfig() || shouldFloatSecondaryLayer(pill)) {
         syncTopOverlayForLayerWithSiblings(pill, nil, nil, YES);
         return;
     }
@@ -1416,7 +1446,7 @@ static void ensureAndSyncTopOverlayForLayer(CALayer *pill) {
     syncTopOverlayForLayerWithSiblings(pill, nil, nil, YES);
     if (newlyAttached && !atomic_load(&loggedOverlay) && !atomic_exchange(&loggedOverlay, true)) {
         os_log(cornerLog,
-               "Attached unified CornerHooks overlay on %{public}s (name=%{public}@, super=%{public}s, superMasksToBounds=%d, masksToBounds=%d, isGeometryFlipped=%d, contentsAreFlipped=%d, earRadius=%.1f pt)",
+               "Attached concave ears overlay on %{public}s (name=%{public}@, super=%{public}s, superMasksToBounds=%d, masksToBounds=%d, isGeometryFlipped=%d, contentsAreFlipped=%d, earRadius=%.1f pt)",
                class_getName(object_getClass(pill)),
                pill.name ?: @"(null)",
                pill.superlayer ? class_getName(object_getClass(pill.superlayer)) : "(null)",
@@ -1428,8 +1458,20 @@ static void ensureAndSyncTopOverlayForLayer(CALayer *pill) {
     }
 }
 
+static BOOL isCampoSDFElementLayer(CALayer *layer);
+static NICampoSDFState *campoSDFStateForLayer(CALayer *layer, BOOL createIfMissing);
+static CGFloat campoBleedPosYDelta(CALayer *layer, CGFloat bleed);
+static void logCampoSDFBleedOnce(CALayer *layer, CGFloat origY, CGFloat bledY, CGFloat bledH);
+static void syncCampoSDFPresentationModifiers(CALayer *layer, NICampoSDFState *st, BOOL applyBleed);
+static void applyCampoSDFTopBleedIfNeeded(CALayer *layer);
+static void removeCampoSDFTopBleedIfNeeded(CALayer *layer);
+
 static void applySquareTopCorners(CALayer *layer) {
     if (!squareTopCornersEnabled) return;
+    if (isCampoSDFElementLayer(layer)) {
+        applyCampoSDFTopBleedIfNeeded(layer);
+        return;
+    }
     if (shouldFloatSecondaryLayer(layer)) {
         trackLayer(layer);
         if (isCenterHUDPillLayer(layer)) {
@@ -1590,6 +1632,49 @@ static void niSetFilters(CALayer *self, SEL cmd, NSArray *filters) {
 }
 
 static void niViewSetFrame(NSView *self, SEL cmd, NSRect frame) {
+    CALayer *campoLayer = self.layer;
+    NSWindow *selfWin = self.window;
+    if (!inDockedViewFrameUpdate &&
+        (!selfWin || selfWin.frame.size.height > 100.0) &&
+        isCampoSDFElementLayer(campoLayer)) {
+        trackLayer(campoLayer);
+        NICampoSDFState *st = campoSDFStateForLayer(campoLayer, YES);
+        st->hostView = self;
+        if (squareTopCornersEnabled) {
+            if (frame.size.width > 0.5 && frame.size.height > 0.5) {
+                CGFloat origY = frame.origin.y;
+                CGFloat bleed = kCampoSDFTopBleed;
+                if (self.isFlipped)
+                    frame.origin.y -= bleed;
+                frame.size.height += bleed;
+                st->modelBled = YES;
+                st->viewBled = YES;
+                st->bleed = bleed;
+                st->appliedPosDelta = campoBleedPosYDelta(campoLayer, bleed);
+                BOOL prev = inDockedViewFrameUpdate;
+                inDockedViewFrameUpdate = YES;
+                origViewSetFrame(self, cmd, frame);
+                inDockedViewFrameUpdate = prev;
+                st->lastBledPosY = campoLayer.position.y;
+                st->lastBledHeight = campoLayer.bounds.size.height;
+                syncCampoSDFPresentationModifiers(campoLayer, st, YES);
+                logCampoSDFBleedOnce(campoLayer, origY, frame.origin.y, frame.size.height);
+                return;
+            }
+            st->modelBled = NO;
+            st->viewBled = NO;
+            st->bleed = 0.0;
+            st->appliedPosDelta = 0.0;
+            st->lastBledPosY = 0.0;
+            st->lastBledHeight = 0.0;
+            BOOL prev = inDockedViewFrameUpdate;
+            inDockedViewFrameUpdate = YES;
+            origViewSetFrame(self, cmd, frame);
+            inDockedViewFrameUpdate = prev;
+            syncCampoSDFPresentationModifiers(campoLayer, st, NO);
+            return;
+        }
+    }
     if (squareTopCornersEnabled && !inDockedViewFrameUpdate) {
         CALayer *layer = self.layer;
         CGFloat ext = topExtensionForLayer(layer);
@@ -1639,6 +1724,57 @@ static void niViewSetFrame(NSView *self, SEL cmd, NSRect frame) {
 }
 
 static void niSetPosition(CALayer *self, SEL cmd, CGPoint pos) {
+    if (!inDockedViewFrameUpdate && isCampoSDFElementLayer(self)) {
+        trackLayer(self);
+        if (squareTopCornersEnabled) {
+            NICampoSDFState *st = campoSDFStateForLayer(self, YES);
+            if (st->modelBled) {
+                BOOL alreadyBledPos = NO;
+                if (st->viewBled) {
+                    NSView *view = st->hostView;
+                    if (!view && [self.delegate isKindOfClass:NSView.class])
+                        view = (NSView *)self.delegate;
+                    if (view && view.layer == self) {
+                        NSRect vf = view.frame;
+                        CGFloat expectedPosY = vf.origin.y + self.anchorPoint.y * vf.size.height;
+                        if (fabs(pos.y - expectedPosY) < 0.05)
+                            alreadyBledPos = YES;
+                    }
+                }
+                if (!alreadyBledPos && st->hasRawPMPosY &&
+                    fabs(pos.y - (st->rawPMPosY + st->appliedPosDelta)) < 0.05) {
+                    alreadyBledPos = YES;
+                }
+                if (!alreadyBledPos) {
+                    CGFloat posDelta = campoBleedPosYDelta(self, st->bleed);
+                    pos.y += posDelta;
+                    st->appliedPosDelta = posDelta;
+                }
+                st->lastBledPosY = pos.y;
+                origSetPosition(self, cmd, pos);
+                return;
+            }
+            if (self.bounds.size.width > 0.5 && self.bounds.size.height > 0.5) {
+                CGFloat bleed = kCampoSDFTopBleed;
+                CGFloat posDelta = campoBleedPosYDelta(self, bleed);
+                CGFloat origY = pos.y;
+                pos.y += posDelta;
+                CGRect b = self.bounds;
+                b.size.height += bleed;
+                st->modelBled = YES;
+                st->viewBled = NO;
+                st->bleed = bleed;
+                st->appliedPosDelta = posDelta;
+                st->lastBledPosY = pos.y;
+                st->lastBledHeight = b.size.height;
+                origSetBounds(self, @selector(setBounds:), b);
+                origSetPosition(self, cmd, pos);
+                syncCampoSDFPresentationModifiers(self, st, YES);
+                logCampoSDFBleedOnce(self, origY, pos.y, b.size.height);
+                return;
+            }
+        }
+    }
     if (squareTopCornersEnabled && !inDockedViewFrameUpdate && isDockableCenterHUDLayer(self) && self.anchorPoint.y == 0.0) {
         CGRect targetBounds = CGRectZero;
         targetLayerGeometry(self, nil, nil, &targetBounds, NULL);
@@ -1695,6 +1831,65 @@ static void niSetPosition(CALayer *self, SEL cmd, CGPoint pos) {
 }
 
 static void niSetBounds(CALayer *self, SEL cmd, CGRect bounds) {
+    if (!inDockedViewFrameUpdate && isCampoSDFElementLayer(self)) {
+        trackLayer(self);
+        if (squareTopCornersEnabled) {
+            NICampoSDFState *st = campoSDFStateForLayer(self, YES);
+            if (bounds.size.width > 0.5 && bounds.size.height > 0.5) {
+                if (st->modelBled) {
+                    BOOL alreadyBledH = NO;
+                    if (st->viewBled) {
+                        NSView *view = st->hostView;
+                        if (!view && [self.delegate isKindOfClass:NSView.class])
+                            view = (NSView *)self.delegate;
+                        if (view && view.layer == self && fabs(bounds.size.height - view.frame.size.height) < 0.05)
+                            alreadyBledH = YES;
+                    }
+                    if (!alreadyBledH && st->hasRawPMHeight &&
+                        fabs(bounds.size.height - (st->rawPMHeight + st->bleed)) < 0.05) {
+                        alreadyBledH = YES;
+                    }
+                    if (!alreadyBledH)
+                        bounds.size.height += st->bleed;
+                    st->lastBledHeight = bounds.size.height;
+                    origSetBounds(self, cmd, bounds);
+                    return;
+                }
+                CGFloat bleed = kCampoSDFTopBleed;
+                CGFloat posDelta = campoBleedPosYDelta(self, bleed);
+                CGPoint pos = self.position;
+                CGFloat origY = pos.y;
+                pos.y += posDelta;
+                bounds.size.height += bleed;
+                st->modelBled = YES;
+                st->viewBled = NO;
+                st->bleed = bleed;
+                st->appliedPosDelta = posDelta;
+                st->lastBledPosY = pos.y;
+                st->lastBledHeight = bounds.size.height;
+                origSetPosition(self, @selector(setPosition:), pos);
+                origSetBounds(self, cmd, bounds);
+                syncCampoSDFPresentationModifiers(self, st, YES);
+                logCampoSDFBleedOnce(self, origY, pos.y, bounds.size.height);
+                return;
+            }
+            if (st->modelBled) {
+                CGFloat appliedPosDelta = st->appliedPosDelta;
+                st->modelBled = NO;
+                st->viewBled = NO;
+                st->bleed = 0.0;
+                st->appliedPosDelta = 0.0;
+                st->lastBledPosY = 0.0;
+                st->lastBledHeight = 0.0;
+                CGPoint pos = self.position;
+                pos.y -= appliedPosDelta;
+                origSetPosition(self, @selector(setPosition:), pos);
+                origSetBounds(self, cmd, bounds);
+                syncCampoSDFPresentationModifiers(self, st, NO);
+                return;
+            }
+        }
+    }
     BOOL shouldDockAfter = NO;
     if (squareTopCornersEnabled && !inDockedViewFrameUpdate && isDockableCenterHUDLayer(self)) {
         CGPoint targetPos = CGPointZero;
@@ -1862,6 +2057,486 @@ static id replaceBoundsHeight(id val, NSString *kp, CGFloat newH) {
         return @(newH);
     }
     return nil;
+}
+
+static BOOL isCampoSDFElementLayer(CALayer *layer) {
+    if (!layer || !sdfElementLayerClass) return NO;
+    if (![layer isKindOfClass:sdfElementLayerClass]) return NO;
+    NSString *name = layer.name;
+    if (!name || ![name hasPrefix:@"SDFElementViewDisplayItem-"])
+        return NO;
+    NICampoSDFState *st = objc_getAssociatedObject(layer, kCampoSDFStateKey);
+    if (st && st->hostView && st->hostView.window && st->hostView.window.frame.size.height <= 100.0)
+        return NO;
+    for (CALayer *cur = layer; cur; cur = cur.superlayer) {
+        if ([cur.delegate isKindOfClass:NSView.class]) {
+            NSWindow *win = ((NSView *)cur.delegate).window;
+            if (win)
+                return win.frame.size.height > 100.0;
+        }
+    }
+    return YES;
+}
+
+static NICampoSDFState *campoSDFStateForLayer(CALayer *layer, BOOL createIfMissing) {
+    if (!layer) return nil;
+    NICampoSDFState *st = objc_getAssociatedObject(layer, kCampoSDFStateKey);
+    if (!st && createIfMissing) {
+        st = [NICampoSDFState new];
+        objc_setAssociatedObject(layer, kCampoSDFStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return st;
+}
+
+static CGFloat campoBleedPosYDelta(CALayer *layer, CGFloat bleed) {
+    CGFloat apY = layer ? layer.anchorPoint.y : 0.5;
+    return isLayerFlipped(layer) ? -(1.0 - apY) * bleed : apY * bleed;
+}
+
+static void logCampoSDFBleedOnce(CALayer *layer, CGFloat origY, CGFloat bledY, CGFloat bledH) {
+    if (!atomic_load(&loggedCampoSDF) && !atomic_exchange(&loggedCampoSDF, true)) {
+        os_log(cornerLog,
+               "Applied Campo SDF top bleed (+%.1f pt) on %{public}s (name=%{public}@, apY=%.2f, flipped=%d): y=%.2f -> %.2f, height=%.2f pt",
+               kCampoSDFTopBleed,
+               class_getName(object_getClass(layer)),
+               layer.name ?: @"(null)",
+               layer.anchorPoint.y,
+               isLayerFlipped(layer),
+               origY,
+               bledY,
+               bledH);
+    }
+}
+
+static NSArray *campoPresentationModifiersForLayer(CALayer *layer) {
+    if (!layer) return nil;
+    SEL modsSel = NSSelectorFromString(@"presentationModifiers");
+    if (![layer respondsToSelector:modsSel]) return nil;
+    NSArray * (*getMods)(id, SEL) = (NSArray * (*)(id, SEL))[layer methodForSelector:modsSel];
+    return getMods ? [getMods(layer, modsSel) copy] : nil;
+}
+
+static BOOL campoSDFHasActiveBounds(CALayer *layer, NICampoSDFState *st, id skipModifier) {
+    if (!layer) return NO;
+    if (st && st->modelBled) return YES;
+    if (layer.bounds.size.width > 0.5 && layer.bounds.size.height > 0.5) return YES;
+    if (st && st->hasRawPMHeight && st->rawPMHeight > 0.5) return YES;
+    NSArray *mods = campoPresentationModifiersForLayer(layer);
+    for (id m in mods) {
+        if (m == skipModifier) continue;
+        id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)m;
+        if ([pm additive]) continue;
+        CGFloat h = 0.0;
+        if (extractBoundsHeight([pm value], [pm keyPath], &h) && h > 0.5)
+            return YES;
+    }
+    return NO;
+}
+
+static void syncCampoSDFPositionModifiersSkipping(CALayer *layer, NICampoSDFState *st, BOOL applyBleed, id skipModifier) {
+    if (!layer || !st || !origPMSetValue) return;
+    NSArray *mods = campoPresentationModifiersForLayer(layer);
+    if (!mods || mods.count == 0) return;
+
+    CGFloat posDelta = campoBleedPosYDelta(layer, kCampoSDFTopBleed);
+    for (id modifier in mods) {
+        if (modifier == skipModifier) continue;
+        id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+        if ([pm additive]) continue;
+        NSString *kp = [pm keyPath];
+        if (![kp isEqualToString:@"position"] && ![kp isEqualToString:@"position.y"])
+            continue;
+        NIModifierBinding *binding = objc_getAssociatedObject(modifier, kPMBindingKey);
+        if (!binding) {
+            if (!applyBleed) continue;
+            binding = [NIModifierBinding new];
+            binding->layer = layer;
+            binding->adjusted = NO;
+            objc_setAssociatedObject(modifier, kPMBindingKey, binding, OBJC_ASSOCIATION_RETAIN);
+        }
+        id curVal = [pm value];
+        CGFloat curY = 0.0;
+        if (!extractPosY(curVal, kp, &curY)) continue;
+
+        if (applyBleed) {
+            CGFloat rawY = curY;
+            if (binding->adjusted && st->hasRawPMPosY) {
+                rawY = st->rawPMPosY;
+            } else if (!binding->adjusted && st->modelBled &&
+                       fabs(curY - st->lastBledPosY) < 0.05 &&
+                       fabs(curY - layer.position.y) < 0.05) {
+                rawY = curY - st->appliedPosDelta;
+            }
+            st->hasRawPMPosY = YES;
+            st->rawPMPosY = rawY;
+            CGFloat targetY = rawY + posDelta;
+            binding->adjusted = YES;
+            if (fabs(targetY - curY) > 0.0001) {
+                id adj = replacePosY(curVal, kp, targetY);
+                if (adj) {
+                    BOOL prev = inPMSetValue;
+                    inPMSetValue = YES;
+                    origPMSetValue(modifier, @selector(setValue:), adj);
+                    inPMSetValue = prev;
+                }
+            }
+        } else if (binding->adjusted) {
+            binding->adjusted = NO;
+            if (st->hasRawPMPosY && fabs(st->rawPMPosY - curY) > 0.0001) {
+                id restored = replacePosY(curVal, kp, st->rawPMPosY);
+                if (restored) {
+                    BOOL prev = inPMSetValue;
+                    inPMSetValue = YES;
+                    origPMSetValue(modifier, @selector(setValue:), restored);
+                    inPMSetValue = prev;
+                }
+            }
+        }
+    }
+}
+
+static void syncCampoSDFPresentationModifiers(CALayer *layer, NICampoSDFState *st, BOOL applyBleed) {
+    if (!layer || !st || !origPMSetValue) return;
+    NSArray *mods = campoPresentationModifiersForLayer(layer);
+    if (!mods || mods.count == 0) {
+        if (!applyBleed) {
+            st->hasRawPMPosY = NO;
+            st->hasRawPMHeight = NO;
+        }
+        return;
+    }
+
+    if (!applyBleed) {
+        syncCampoSDFPositionModifiersSkipping(layer, st, NO, nil);
+        for (id modifier in mods) {
+            NIModifierBinding *binding = objc_getAssociatedObject(modifier, kPMBindingKey);
+            if (!binding || !binding->adjusted) continue;
+            id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+            if ([pm additive]) {
+                binding->adjusted = NO;
+                continue;
+            }
+            NSString *kp = [pm keyPath];
+            if (![kp isEqualToString:@"bounds"] &&
+                ![kp isEqualToString:@"bounds.size"] &&
+                ![kp isEqualToString:@"bounds.size.height"])
+                continue;
+            id curVal = [pm value];
+            binding->adjusted = NO;
+            if (st->hasRawPMHeight) {
+                id restored = replaceBoundsHeight(curVal, kp, st->rawPMHeight);
+                if (restored) {
+                    BOOL prev = inPMSetValue;
+                    inPMSetValue = YES;
+                    origPMSetValue(modifier, @selector(setValue:), restored);
+                    inPMSetValue = prev;
+                }
+            }
+        }
+        st->hasRawPMPosY = NO;
+        st->hasRawPMHeight = NO;
+        return;
+    }
+
+    // Pass 1: Bounds modifiers so active-bounds state is known before shifting position modifiers.
+    for (id modifier in mods) {
+        id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+        if ([pm additive]) continue;
+        NSString *kp = [pm keyPath];
+        if (![kp isEqualToString:@"bounds"] &&
+            ![kp isEqualToString:@"bounds.size"] &&
+            ![kp isEqualToString:@"bounds.size.height"])
+            continue;
+        NIModifierBinding *binding = objc_getAssociatedObject(modifier, kPMBindingKey);
+        if (!binding) {
+            binding = [NIModifierBinding new];
+            binding->layer = layer;
+            binding->adjusted = NO;
+            objc_setAssociatedObject(modifier, kPMBindingKey, binding, OBJC_ASSOCIATION_RETAIN);
+        }
+        id curVal = [pm value];
+        CGFloat curH = 0.0;
+        if (!extractBoundsHeight(curVal, kp, &curH) || curH <= 0.5) {
+            binding->adjusted = NO;
+            continue;
+        }
+        CGFloat rawH = curH;
+        if (binding->adjusted && st->hasRawPMHeight) {
+            rawH = st->rawPMHeight;
+        } else if (!binding->adjusted && st->modelBled && st->lastBledHeight > st->bleed &&
+                   fabs(curH - st->lastBledHeight) < 0.05 &&
+                   fabs(curH - layer.bounds.size.height) < 0.05) {
+            rawH = fmax(0.0, curH - st->bleed);
+        }
+        st->hasRawPMHeight = YES;
+        st->rawPMHeight = rawH;
+        CGFloat targetH = rawH + kCampoSDFTopBleed;
+        binding->adjusted = YES;
+        if (fabs(targetH - curH) > 0.0001) {
+            id adj = replaceBoundsHeight(curVal, kp, targetH);
+            if (adj) {
+                BOOL prev = inPMSetValue;
+                inPMSetValue = YES;
+                origPMSetValue(modifier, @selector(setValue:), adj);
+                inPMSetValue = prev;
+            }
+        }
+    }
+
+    // Pass 2: Position modifiers (only when active bounds exist).
+    BOOL active = campoSDFHasActiveBounds(layer, st, nil);
+    syncCampoSDFPositionModifiersSkipping(layer, st, active, nil);
+}
+
+static void applyCampoSDFTopBleedIfNeeded(CALayer *layer) {
+    if (!squareTopCornersEnabled || !isCampoSDFElementLayer(layer)) return;
+    trackLayer(layer);
+    NICampoSDFState *st = campoSDFStateForLayer(layer, YES);
+    if (st->modelBled) {
+        if (!st->viewBled) {
+            CGFloat expectedDelta = campoBleedPosYDelta(layer, st->bleed);
+            if (fabs(expectedDelta - st->appliedPosDelta) > 0.001) {
+                CGPoint pos = layer.position;
+                pos.y += (expectedDelta - st->appliedPosDelta);
+                st->appliedPosDelta = expectedDelta;
+                st->lastBledPosY = pos.y;
+                origSetPosition(layer, @selector(setPosition:), pos);
+            }
+        }
+        syncCampoSDFPresentationModifiers(layer, st, YES);
+        return;
+    }
+
+    NSView *hostView = st->hostView;
+    if (!hostView && [layer.delegate isKindOfClass:NSView.class])
+        hostView = (NSView *)layer.delegate;
+    if (hostView && hostView.layer == layer) {
+        NSRect vf = hostView.frame;
+        if (vf.size.width > 0.5 && vf.size.height > 0.5) {
+            CGFloat bleed = kCampoSDFTopBleed;
+            CGFloat origY = vf.origin.y;
+            if (hostView.isFlipped)
+                vf.origin.y -= bleed;
+            vf.size.height += bleed;
+            st->hostView = hostView;
+            st->modelBled = YES;
+            st->viewBled = YES;
+            st->bleed = bleed;
+            st->appliedPosDelta = campoBleedPosYDelta(layer, bleed);
+            BOOL prev = inDockedViewFrameUpdate;
+            inDockedViewFrameUpdate = YES;
+            origViewSetFrame(hostView, @selector(setFrame:), vf);
+            inDockedViewFrameUpdate = prev;
+            st->lastBledPosY = layer.position.y;
+            st->lastBledHeight = layer.bounds.size.height;
+            syncCampoSDFPresentationModifiers(layer, st, YES);
+            logCampoSDFBleedOnce(layer, origY, vf.origin.y, vf.size.height);
+            return;
+        }
+    }
+
+    CGRect b = layer.bounds;
+    if (b.size.width > 0.5 && b.size.height > 0.5) {
+        CGFloat bleed = kCampoSDFTopBleed;
+        CGFloat posDelta = campoBleedPosYDelta(layer, bleed);
+        CGPoint pos = layer.position;
+        CGFloat origY = pos.y;
+        pos.y += posDelta;
+        b.size.height += bleed;
+        st->modelBled = YES;
+        st->viewBled = NO;
+        st->bleed = bleed;
+        st->appliedPosDelta = posDelta;
+        st->lastBledPosY = pos.y;
+        st->lastBledHeight = b.size.height;
+        origSetPosition(layer, @selector(setPosition:), pos);
+        origSetBounds(layer, @selector(setBounds:), b);
+        syncCampoSDFPresentationModifiers(layer, st, YES);
+        logCampoSDFBleedOnce(layer, origY, pos.y, b.size.height);
+        return;
+    }
+
+    syncCampoSDFPresentationModifiers(layer, st, YES);
+}
+
+static void removeCampoSDFTopBleedIfNeeded(CALayer *layer) {
+    if (!layer) return;
+    NICampoSDFState *st = campoSDFStateForLayer(layer, NO);
+    if (!st) return;
+    syncCampoSDFPresentationModifiers(layer, st, NO);
+    if (!st->modelBled) return;
+
+    CGFloat bleed = st->bleed;
+    CGFloat appliedPosDelta = st->appliedPosDelta;
+    BOOL wasViewBled = st->viewBled;
+    NSView *hostView = st->hostView;
+    if (!hostView && [layer.delegate isKindOfClass:NSView.class])
+        hostView = (NSView *)layer.delegate;
+    st->modelBled = NO;
+    st->viewBled = NO;
+    st->bleed = 0.0;
+    st->appliedPosDelta = 0.0;
+    st->lastBledPosY = 0.0;
+    st->lastBledHeight = 0.0;
+
+    if (wasViewBled && hostView && hostView.layer == layer) {
+        NSRect vf = hostView.frame;
+        if (hostView.isFlipped)
+            vf.origin.y += bleed;
+        vf.size.height = fmax(0.0, vf.size.height - bleed);
+        BOOL prev = inDockedViewFrameUpdate;
+        inDockedViewFrameUpdate = YES;
+        origViewSetFrame(hostView, @selector(setFrame:), vf);
+        inDockedViewFrameUpdate = prev;
+        return;
+    }
+
+    CGPoint pos = layer.position;
+    pos.y -= appliedPosDelta;
+    origSetPosition(layer, @selector(setPosition:), pos);
+    CGRect b = layer.bounds;
+    b.size.height = fmax(0.0, b.size.height - bleed);
+    origSetBounds(layer, @selector(setBounds:), b);
+}
+
+static id processCampoSDFPresentationModifierValue(CALayer *layer, id modifier, NIModifierBinding *binding,
+                                                   id val, BOOL isInitialAttach, BOOL *outChanged) {
+    if (outChanged) *outChanged = NO;
+    if (!layer || !modifier || !binding || !val) return val;
+
+    id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+    // Leave additive spring deltas completely untouched so bottom/side breathing springs work natively.
+    if ([pm additive]) return val;
+
+    NSString *kp = [pm keyPath];
+    NICampoSDFState *st = campoSDFStateForLayer(layer, YES);
+
+    if ([kp isEqualToString:@"position"] || [kp isEqualToString:@"position.y"]) {
+        CGFloat rawY = 0.0;
+        if (!extractPosY(val, kp, &rawY)) return val;
+        if (isInitialAttach && st->modelBled &&
+            fabs(rawY - st->lastBledPosY) < 0.05 &&
+            fabs(rawY - layer.position.y) < 0.05) {
+            st->hasRawPMPosY = YES;
+            st->rawPMPosY = rawY - st->appliedPosDelta;
+            binding->adjusted = YES;
+            return val;
+        }
+        st->hasRawPMPosY = YES;
+        st->rawPMPosY = rawY;
+        if (campoSDFHasActiveBounds(layer, st, modifier)) {
+            CGFloat posDelta = campoBleedPosYDelta(layer, kCampoSDFTopBleed);
+            id adj = replacePosY(val, kp, rawY + posDelta);
+            if (adj) {
+                binding->adjusted = YES;
+                if (outChanged) *outChanged = YES;
+                return adj;
+            }
+        }
+        binding->adjusted = NO;
+        return val;
+    }
+
+    if ([kp isEqualToString:@"bounds"] ||
+        [kp isEqualToString:@"bounds.size"] ||
+        [kp isEqualToString:@"bounds.size.height"]) {
+        CGFloat rawH = 0.0;
+        if (!extractBoundsHeight(val, kp, &rawH) || rawH <= 0.5) {
+            st->hasRawPMHeight = NO;
+            binding->adjusted = NO;
+            if (!st->modelBled && (layer.bounds.size.width <= 0.5 || layer.bounds.size.height <= 0.5))
+                syncCampoSDFPositionModifiersSkipping(layer, st, NO, modifier);
+            return val;
+        }
+        if (isInitialAttach && st->modelBled && st->lastBledHeight > st->bleed &&
+            fabs(rawH - st->lastBledHeight) < 0.05 &&
+            fabs(rawH - layer.bounds.size.height) < 0.05) {
+            st->hasRawPMHeight = YES;
+            st->rawPMHeight = fmax(0.0, rawH - st->bleed);
+            binding->adjusted = YES;
+            syncCampoSDFPositionModifiersSkipping(layer, st, YES, modifier);
+            return val;
+        }
+        st->hasRawPMHeight = YES;
+        st->rawPMHeight = rawH;
+        binding->adjusted = YES;
+        syncCampoSDFPositionModifiersSkipping(layer, st, YES, modifier);
+        id adj = replaceBoundsHeight(val, kp, rawH + kCampoSDFTopBleed);
+        if (adj) {
+            if (outChanged) *outChanged = YES;
+            return adj;
+        }
+        return val;
+    }
+
+    return val;
+}
+
+static id adjustCampoSDFAnimatedValue(CALayer *layer, id val, NSString *kp, BOOL additive, BOOL *outChanged) {
+    if (outChanged) *outChanged = NO;
+    if (!val || !kp || additive) return val;
+
+    if ([kp isEqualToString:@"position"] || [kp isEqualToString:@"position.y"]) {
+        CGFloat rawY = 0.0;
+        if (extractPosY(val, kp, &rawY)) {
+            id adj = replacePosY(val, kp, rawY + campoBleedPosYDelta(layer, kCampoSDFTopBleed));
+            if (adj) {
+                if (outChanged) *outChanged = YES;
+                return adj;
+            }
+        }
+        return val;
+    }
+
+    CGFloat rawH = 0.0;
+    if (extractBoundsHeight(val, kp, &rawH) && rawH > 0.5) {
+        id adj = replaceBoundsHeight(val, kp, rawH + kCampoSDFTopBleed);
+        if (adj) {
+            if (outChanged) *outChanged = YES;
+            return adj;
+        }
+    }
+    return val;
+}
+
+static CAAnimation *adjustedCampoSDFAnimationIfNeeded(CALayer *layer, CAAnimation *anim, BOOL *outChanged) {
+    if (outChanged) *outChanged = NO;
+    if (!anim) return anim;
+
+    if ([anim isKindOfClass:[CABasicAnimation class]]) {
+        CABasicAnimation *basic = (CABasicAnimation *)anim;
+        NSString *kp = basic.keyPath;
+        BOOL additive = basic.isAdditive;
+        BOOL fromChanged = NO, toChanged = NO;
+        id adjFrom = adjustCampoSDFAnimatedValue(layer, basic.fromValue, kp, additive, &fromChanged);
+        id adjTo = adjustCampoSDFAnimatedValue(layer, basic.toValue, kp, additive, &toChanged);
+        if (fromChanged || toChanged) {
+            CABasicAnimation *copy = [basic copy];
+            if (fromChanged) copy.fromValue = adjFrom;
+            if (toChanged) copy.toValue = adjTo;
+            if (outChanged) *outChanged = YES;
+            return copy;
+        }
+    } else if ([anim isKindOfClass:[CAAnimationGroup class]]) {
+        CAAnimationGroup *group = (CAAnimationGroup *)anim;
+        NSArray<CAAnimation *> *children = group.animations;
+        NSMutableArray<CAAnimation *> *newChildren = nil;
+        for (NSUInteger i = 0; i < children.count; i++) {
+            BOOL childChanged = NO;
+            CAAnimation *adjChild = adjustedCampoSDFAnimationIfNeeded(layer, children[i], &childChanged);
+            if (childChanged) {
+                if (!newChildren) newChildren = [children mutableCopy];
+                newChildren[i] = adjChild;
+            }
+        }
+        if (newChildren) {
+            CAAnimationGroup *copy = [group copy];
+            copy.animations = newChildren;
+            if (outChanged) *outChanged = YES;
+            return copy;
+        }
+    }
+    return anim;
 }
 
 static id adjustAnimatedValue(id val, NSString *keyPath, BOOL additive, CGFloat shift, CGFloat ext, BOOL *outChanged) {
@@ -2405,6 +3080,28 @@ static BOOL isOverlaySyncKeyPath(NSString *kp) {
 }
 
 static void niAddPresentationModifier(CALayer *self, SEL cmd, id modifier) {
+    if (modifier && isCampoSDFElementLayer(self)) {
+        trackLayer(self);
+        if (squareTopCornersEnabled) {
+            applyCampoSDFTopBleedIfNeeded(self);
+            NIModifierBinding *binding = [NIModifierBinding new];
+            binding->layer = self;
+            binding->adjusted = NO;
+            objc_setAssociatedObject(modifier, kPMBindingKey, binding, OBJC_ASSOCIATION_RETAIN);
+
+            id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)modifier;
+            BOOL changed = NO;
+            id adj = processCampoSDFPresentationModifierValue(self, modifier, binding, [pm value], YES, &changed);
+            if (changed && origPMSetValue) {
+                BOOL prev = inPMSetValue;
+                inPMSetValue = YES;
+                origPMSetValue(modifier, @selector(setValue:), adj);
+                inPMSetValue = prev;
+            }
+        }
+        origAddPresentationModifier(self, cmd, modifier);
+        return;
+    }
     BOOL shouldSyncOverlay = NO;
     BOOL ensureOverlayAfter = NO;
     if (squareTopCornersEnabled && modifier && isPotentialCenterHUDModifierLayer(self)) {
@@ -2463,6 +3160,26 @@ static void niRemovePresentationModifier(CALayer *self, SEL cmd, id modifier) {
     if (modifier)
         objc_setAssociatedObject(modifier, kPMBindingKey, nil, OBJC_ASSOCIATION_RETAIN);
 
+    NICampoSDFState *campoState = campoSDFStateForLayer(self, NO);
+    if (campoState) {
+        BOOL hasPosPM = NO;
+        BOOL hasBoundsPM = NO;
+        NSArray *mods = campoPresentationModifiersForLayer(self);
+        for (id m in mods) {
+            id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)m;
+            if ([pm additive]) continue;
+            NSString *kp = [pm keyPath];
+            if ([kp isEqualToString:@"position"] || [kp isEqualToString:@"position.y"])
+                hasPosPM = YES;
+            else if ([kp isEqualToString:@"bounds"] || [kp isEqualToString:@"bounds.size"] ||
+                     [kp isEqualToString:@"bounds.size.height"])
+                hasBoundsPM = YES;
+        }
+        if (!hasPosPM) campoState->hasRawPMPosY = NO;
+        if (!hasBoundsPM) campoState->hasRawPMHeight = NO;
+        return;
+    }
+
     NILayerPMState *state = pmStateForLayer(self, NO);
     if (state) {
         BOOL hasPosPM = NO;
@@ -2502,23 +3219,30 @@ static void niPMSetValue(id self, SEL cmd, id val) {
     NIModifierBinding *binding = nil;
     id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)self;
     NSString *kp = nil;
+    BOOL isCampo = NO;
     if (squareTopCornersEnabled && !inPMSetValue) {
         binding = objc_getAssociatedObject(self, kPMBindingKey);
         CALayer *layer = binding ? binding->layer : nil;
         if (layer) {
             kp = [pm keyPath];
             BOOL changed = NO;
-            BOOL zeroVel = NO;
-            id adj = processPresentationModifierValue(layer, self, binding, val, NO, &changed, &zeroVel);
-            (void)zeroVel;
-            if (changed) val = adj;
+            if (isCampoSDFElementLayer(layer)) {
+                isCampo = YES;
+                id adj = processCampoSDFPresentationModifierValue(layer, self, binding, val, NO, &changed);
+                if (changed) val = adj;
+            } else {
+                BOOL zeroVel = NO;
+                id adj = processPresentationModifierValue(layer, self, binding, val, NO, &changed, &zeroVel);
+                (void)zeroVel;
+                if (changed) val = adj;
+            }
         }
     }
     BOOL prev = inPMSetValue;
     inPMSetValue = YES;
     origPMSetValue(self, cmd, val);
     inPMSetValue = prev;
-    if (binding && binding->layer && isOverlaySyncKeyPath(kp)) {
+    if (!isCampo && binding && binding->layer && isOverlaySyncKeyPath(kp)) {
         if (!shouldFloatSecondaryLayerWithUpdatedPM(binding->layer, self, val))
             ensureTopOverlayAttachmentForLayer(binding->layer);
         syncTopOverlayForLayerWithSiblings(binding->layer, self, val, YES);
@@ -2529,23 +3253,30 @@ static void niPMSetValueVelocity(id self, SEL cmd, id val, id vel) {
     NIModifierBinding *binding = nil;
     id<NICAPresentationModifier> pm = (id<NICAPresentationModifier>)self;
     NSString *kp = nil;
+    BOOL isCampo = NO;
     if (squareTopCornersEnabled && !inPMSetValue) {
         binding = objc_getAssociatedObject(self, kPMBindingKey);
         CALayer *layer = binding ? binding->layer : nil;
         if (layer) {
             kp = [pm keyPath];
             BOOL changed = NO;
-            BOOL zeroVel = NO;
-            id adj = processPresentationModifierValue(layer, self, binding, val, NO, &changed, &zeroVel);
-            if (changed) val = adj;
-            if (zeroVel) vel = zeroVerticalVelocityIfNeeded(vel, kp);
+            if (isCampoSDFElementLayer(layer)) {
+                isCampo = YES;
+                id adj = processCampoSDFPresentationModifierValue(layer, self, binding, val, NO, &changed);
+                if (changed) val = adj;
+            } else {
+                BOOL zeroVel = NO;
+                id adj = processPresentationModifierValue(layer, self, binding, val, NO, &changed, &zeroVel);
+                if (changed) val = adj;
+                if (zeroVel) vel = zeroVerticalVelocityIfNeeded(vel, kp);
+            }
         }
     }
     BOOL prev = inPMSetValue;
     inPMSetValue = YES;
     origPMSetValueVelocity(self, cmd, val, vel);
     inPMSetValue = prev;
-    if (binding && binding->layer && isOverlaySyncKeyPath(kp)) {
+    if (!isCampo && binding && binding->layer && isOverlaySyncKeyPath(kp)) {
         if (!shouldFloatSecondaryLayerWithUpdatedPM(binding->layer, self, val))
             ensureTopOverlayAttachmentForLayer(binding->layer);
         syncTopOverlayForLayerWithSiblings(binding->layer, self, val, YES);
@@ -2618,9 +3349,11 @@ static void addMirroredOverlayPathAnimation(CALayer *pill, NITopOverlayAttachmen
     CGFloat toLeftR = 0.0, toRightR = 0.0;
     computeEarRadiiForLayer(pill, fromBounds, pill.position, fromCR, &fromLeftR, &fromRightR);
     computeEarRadiiForLayer(pill, toBounds, pill.position, toCR, &toLeftR, &toRightR);
+    if (fromLeftR <= 0.001 && fromRightR <= 0.001 && toLeftR <= 0.001 && toRightR <= 0.001)
+        return;
 
-    CGPathRef fromPath = createUnifiedTopOverlayPath(fromBounds.size.width, fromBounds.size.height, fromCR, fromLeftR, fromRightR, fromScreenTopY, flipped);
-    CGPathRef toPath = createUnifiedTopOverlayPath(toBounds.size.width, toBounds.size.height, toCR, toLeftR, toRightR, toScreenTopY, flipped);
+    CGPathRef fromPath = createConcaveEarsPath(fromBounds.size.width, fromBounds.size.height, fromCR, fromLeftR, fromRightR, fromScreenTopY, flipped);
+    CGPathRef toPath = createConcaveEarsPath(toBounds.size.width, toBounds.size.height, toCR, toLeftR, toRightR, toScreenTopY, flipped);
     if (fromPath && toPath) {
         CABasicAnimation *pathAnim = [templateAnim copy];
         pathAnim.keyPath = @"path";
@@ -2636,7 +3369,7 @@ static void addMirroredOverlayPathAnimation(CALayer *pill, NITopOverlayAttachmen
 
 static void mirrorTopOverlayAnimation(CALayer *pill, CAAnimation *anim, NSString *key) {
     NITopOverlayAttachment *ov = objc_getAssociatedObject(pill, kTopOverlayKey);
-    if (!ov || !anim || !squareTopCornersEnabled) return;
+    if (!ov || !anim || !squareTopCornersEnabled || !earsEnabledForCurrentConfig()) return;
     if ([anim isKindOfClass:[CABasicAnimation class]]) {
         CABasicAnimation *basic = (CABasicAnimation *)anim;
         NSString *kp = basic.keyPath;
@@ -2684,6 +3417,14 @@ static void mirrorTopOverlayAnimation(CALayer *pill, CAAnimation *anim, NSString
 }
 
 static void niAddAnimation(CALayer *self, SEL cmd, CAAnimation *anim, NSString *key) {
+    if (squareTopCornersEnabled && anim && isCampoSDFElementLayer(self)) {
+        applyCampoSDFTopBleedIfNeeded(self);
+        BOOL changed = NO;
+        CAAnimation *adj = adjustedCampoSDFAnimationIfNeeded(self, anim, &changed);
+        if (changed) anim = adj;
+        origAddAnimation(self, cmd, anim, key);
+        return;
+    }
     if (squareTopCornersEnabled && anim && isDockableCenterHUDLayer(self) && !shouldFloatSecondaryLayer(self) && self.anchorPoint.y == 0.0) {
         if (savedTopShift(self) <= 0.0)
             dockLayerToTopIfNeeded(self);
@@ -2728,6 +3469,13 @@ static void niWinSetFrameDisplayAnimate(NSWindow *self, SEL cmd, NSRect frameRec
 
 static void refreshLayerForCurrentConfig(CALayer *layer) {
     if (!layer) return;
+    if (isCampoSDFElementLayer(layer)) {
+        if (squareTopCornersEnabled)
+            applyCampoSDFTopBleedIfNeeded(layer);
+        else
+            removeCampoSDFTopBleedIfNeeded(layer);
+        return;
+    }
     if (squareTopCornersEnabled && !shouldFloatSecondaryLayer(layer)) {
         applySquareTopCorners(layer);
     } else {
@@ -2878,6 +3626,7 @@ BOOL NIInstallCornerHooks(NIConfig config, os_log_t log) {
     floatingBubblesEnabled = config.floatingBubbles;
     matchCornerRadiusEnabled = config.matchCornerRadius;
     configuredEarRadius = (config.earRadius > 0.0) ? config.earRadius : 0.0;
+    sdfElementLayerClass = NSClassFromString(@"CASDFElementLayer");
     trackedLayers = [NSHashTable weakObjectsHashTable];
     trackedWindows = [NSHashTable weakObjectsHashTable];
 
@@ -2946,7 +3695,7 @@ BOOL NIInstallCornerHooks(NIConfig config, os_log_t log) {
     }
 
     atomic_store(&installed, true);
-    os_log(log, "Installed CALayer/NSView/NSWindow squareTopCorners + top-dock + unified overlay hooks (windowExt=+%.1f pt, metaballBleed=+%.1f pt, matchCornerRadius=%d, earRadius=%.1f pt, floatingBubbles=%d, pmHook=%d)",
-           kWindowTopExtension, kMetaballTopBleed, matchCornerRadiusEnabled, configuredEarRadius, floatingBubblesEnabled, pmHooked);
+    os_log(log, "Installed CALayer/NSView/NSWindow squareTopCorners + top-dock + unified overlay hooks (windowExt=+%.1f pt, metaballBleed=+%.1f pt, campoSDFBleed=+%.1f pt, campoSDF=%d, matchCornerRadius=%d, earRadius=%.1f pt, floatingBubbles=%d, pmHook=%d)",
+           kWindowTopExtension, kMetaballTopBleed, kCampoSDFTopBleed, sdfElementLayerClass != Nil, matchCornerRadiusEnabled, configuredEarRadius, floatingBubblesEnabled, pmHooked);
     return YES;
 }
