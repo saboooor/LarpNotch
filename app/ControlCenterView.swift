@@ -173,12 +173,22 @@ struct ControlCenterView: View {
     @State private var page: ControlPage = .home
     @State private var showUninstallConfirm = false
     @State private var showResetConfirm = false
+    @State private var showRevertConfirm = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isSIPEnabled: Bool {
+        if case .enabled = store.sipState { return true }
+        return false
+    }
 
     private var state: (String, Color) {
         if store.saveError != nil { return ("Save failed", .red) }
         if store.setupError != nil { return ("Setup failed", .red) }
         if !store.config.enabled { return ("Off", .secondary) }
+        if isSIPEnabled {
+            if case .active = store.status { return ("Active", .green) }
+            return ("SIP enabled", .orange)
+        }
         if !store.serviceState.isInstalled { return ("Setup required", .orange) }
         switch store.status {
         case .active: return ("Active", .green)
@@ -215,7 +225,22 @@ struct ControlCenterView: View {
             Button("Cancel", role: .cancel) {}
             Button("Uninstall", role: .destructive) { store.uninstallService() }
         } message: {
-            Text("This restores the standard menu bar and keeps your saved preferences.")
+            Text("Restores the standard menu bar and MediaRemoteUIService, removes installed files, and keeps your saved preferences.")
+        }
+        .alert("Revert & unload LarpNotch?", isPresented: $showRevertConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Revert & Unload", role: .destructive) {
+                store.revertAndUnload(removeStagedDylib: false)
+            }
+            if store.hasStagedTmpDylib {
+                Button("Revert & Remove /tmp Dylib", role: .destructive) {
+                    store.revertAndUnload(removeStagedDylib: true)
+                }
+            }
+        } message: {
+            Text(store.hasStagedTmpDylib
+                 ? "Disables LarpNotch and restarts MenuBarAgent and MediaRemoteUIService. A staged dylib was also found in /tmp."
+                 : "Disables LarpNotch and restarts MenuBarAgent and MediaRemoteUIService to restore standard macOS behavior.")
         }
     }
 
@@ -244,6 +269,8 @@ struct ControlCenterView: View {
             Menu {
                 Button("Reset to Defaults…") { showResetConfirm = true }
                     .disabled(store.config == .defaults)
+                Button("Revert / Unload…") { showRevertConfirm = true }
+                    .disabled(store.isReverting || store.isRunningSetup)
                 Link("Explore LarpDot", destination: URL(string: "https://larpdot.luminescent.dev")!)
                 Divider()
                 Button("Quit LarpNotch") { NSApp.terminate(nil) }
@@ -261,6 +288,28 @@ struct ControlCenterView: View {
 
     private var home: some View {
         VStack(spacing: 10) {
+            if isSIPEnabled {
+                Button { page = .service } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("SIP is enabled — disable in Recovery to activate.")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.bold())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity)
+                    .module(16)
+                }
+                .buttonStyle(TileStyle())
+            }
             HStack(spacing: 10) {
                 VStack(spacing: 0) {
                     QuickToggle(title: "Dock to Bezel", icon: "rectangle.topthird.inset.filled",
@@ -283,7 +332,7 @@ struct ControlCenterView: View {
                         .help("Show Siri and Spotlight in the notch. Changing this restarts Siri.")
                 }
             }
-            .frame(height: 176)
+            .frame(height: isSIPEnabled ? 160 : 176)
             .disabled(!store.config.enabled)
             VStack(spacing: 11) {
                 LevelControl(title: "Live Activity Width", icon: "waveform.path.ecg",
@@ -318,6 +367,7 @@ struct ControlCenterView: View {
     }
 
     private var needsAttention: Bool {
+        if isSIPEnabled { return true }
         if case .running = store.serviceState { return store.setupError != nil || store.saveError != nil }
         return true
     }
@@ -385,8 +435,15 @@ struct ControlCenterView: View {
                         .foregroundStyle(.secondary)
                     serviceButtons
                     if case .enabled = store.sipState {
-                        Label("System Integrity Protection is enabled.", systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("System Integrity Protection is enabled", systemImage: "info.circle.fill")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.orange)
+                            Text("LarpNotch needs SIP disabled to attach to MenuBarAgent. Boot into macOS Recovery, run `csrutil disable` in Terminal, and restart.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     if let error = store.setupError {
                         Text(error).foregroundStyle(.red).textSelection(.enabled)
@@ -407,10 +464,16 @@ struct ControlCenterView: View {
                             }
                         }.font(.callout).foregroundStyle(.secondary)
                     }
-                    Button(store.isRestarting ? "Restarting…" : "Restart MenuBarAgent") {
-                        store.restartMenuBarAgent()
+                    HStack(spacing: 6) {
+                        Button(store.isRestarting ? "Restarting…" : "Restart MenuBarAgent") {
+                            store.restartMenuBarAgent()
+                        }
+                        .disabled(store.isRestarting || store.isReverting || store.isRunningSetup)
+                        Button(store.isReverting ? "Reverting…" : "Revert / Unload…") {
+                            showRevertConfirm = true
+                        }
+                        .disabled(store.isRestarting || store.isReverting || store.isRunningSetup)
                     }
-                    .disabled(store.isRestarting || store.isRunningSetup)
                 }
                 .padding(15).module()
                 VStack(alignment: .leading, spacing: 12) {

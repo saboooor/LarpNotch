@@ -1,20 +1,75 @@
 # LarpNotch
 
-Self-contained macOS app (`LarpNotch.app`) that brings Dynamic Island-style notch integration, concave bezel ears, expanded Live Activity widths, and persistent live settings to `MenuBarAgent` on Apple Silicon macOS (requires SIP disabled).
+Self-contained macOS app (`LarpNotch.app`) that brings Dynamic Island-style notch integration, concave bezel ears, expanded Live Activity & Now Playing widths, Siri & Spotlight notch integration, and live settings to `MenuBarAgent` on Apple Silicon macOS.
 
 Also check out [LarpDot](https://larpdot.luminescent.dev) — a customizable Dynamic Island overlay for Android with music playback, live activities, and shareable presets.
 
-<p align="center">
-  <img src="docs/images/notch-docked.png" alt="LarpNotch docked to the top bezel with concave ears" width="520">
-  <br>
-  <sub>Docked to the top bezel with concave ears</sub>
-</p>
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/notch-docked.png" alt="LarpNotch docked to the top bezel with concave ears" width="420">
+      <br><sub>Docked to the top bezel with concave ears</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/notch-floating-bubble.png" alt="Docked Live Activity with detached floating bubble" width="420">
+      <br><sub>Detached floating secondary bubble</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/notch-now-playing.png" alt="Expanded Now Playing Live Activity in the notch" width="420">
+      <br><sub>Expanded Now Playing width</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/notch-spotlight.png" alt="Siri and Spotlight Search or Ask pill in the notch" width="420">
+      <br><sub>Siri &amp; Spotlight in the notch</sub>
+    </td>
+  </tr>
+</table>
+
+## Requirements
+
+- **Apple Silicon Mac** (`arm64e`) with a built-in notch display
+- **macOS 27.3 (26C60)** (private framework hooks target this build; incompatible builds safely no-op)
+- **System Integrity Protection (SIP) disabled** — required so `LarpNotchDaemon` can attach `LarpNotch.dylib` to `MenuBarAgent`
+
+To disable SIP:
+1. Shut down your Mac, then press and hold the power button to enter **macOS Recovery**.
+2. Open **Utilities → Terminal** and run `csrutil disable`.
+3. Restart normally. Verify anytime with `csrutil status`.
+
+If you launch `LarpNotch.app` while SIP is still enabled, it displays an in-app notice explaining what is required instead of failing silently.
+
+## Install
+
+### Option 1: GitHub Releases (Recommended)
+
+1. Download the latest `LarpNotch` zip from [**Releases**](https://github.com/saboooor/LarpNotch/releases/latest) and unzip it.
+2. Move `LarpNotch.app` into `/Applications`.
+3. Open `LarpNotch.app`. Because the app is ad-hoc signed, macOS Gatekeeper may block the first launch — open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to `LarpNotch`.
+4. Click the notch icon in the menu bar, open **Service**, and click **Set Up…** to install the background service (no terminal scripts required).
+
+### Option 2: Build from Source
+
+```sh
+make
+make test
+open build/LarpNotch.app
+```
+
+`make` builds the self-contained `build/LarpNotch.app` bundle with `LarpNotch.dylib` and `LarpNotchDaemon` inside `Contents/Resources/`. To install directly into `/Applications` and set up persistence from the terminal, run `make install`.
+
+To build a verified release archive (`build/LarpNotch-v1.0.0-arm64e.zip`) after running the full local and portable test suites:
+
+```sh
+make release
+```
 
 ## Settings
 
-Click the notch icon in the menu bar to open LarpNotch. The main panel has quick toggles and width sliders. Drag a slider or use the arrow keys for precise changes. **Layout** contains padding, corner radii, and cursor settings. **Service** shows setup and status.
+Click the notch icon in the menu bar to open LarpNotch. The main panel has quick toggles and width sliders. Drag a slider or use the arrow keys for precise changes. **Layout** contains padding, corner radii, and cursor clamping settings. **Service** manages setup, status, restarts, and one-click revert.
 
-Click outside the panel to close it. Settings save automatically. Use **•••** to reset preferences or quit the settings app.
+Click outside the panel to close it. Preferences save automatically to `~/.config/larpnotch.json` (see [larpnotch.example.json](larpnotch.example.json)). Use **•••** to reset preferences, revert/unload, or quit the settings app.
 
 <table>
   <tr>
@@ -45,6 +100,35 @@ Click outside the panel to close it. Settings save automatically. Use **••�
   </tr>
 </table>
 
+## One-Command Revert
+
+To immediately unload LarpNotch and restore stock macOS behavior without uninstalling, either click **Service → Revert / Unload…** (or **••• → Revert / Unload…**) in `LarpNotch.app`, or run:
+
+```sh
+python3 -c 'import json,pathlib; p=pathlib.Path.home()/".config/larpnotch.json"; d=json.loads(p.read_text()) if p.exists() else {}; d["enabled"]=False; p.parent.mkdir(parents=True,exist_ok=True); p.write_text(json.dumps(d,indent=2)+"
+")' && launchctl kickstart -kp "gui/$(id -u)/com.apple.MenuBarAgent" && (launchctl kickstart -kp "gui/$(id -u)/com.apple.campo" 2>/dev/null || true) && (killall MediaRemoteUIService 2>/dev/null || true) && rm -f /tmp/NotchIsland.dylib /tmp/LarpNotch.dylib
+```
+
+To completely remove the background LaunchDaemon, installed support binaries, and `LarpNotch.app`:
+
+```sh
+sudo /Applications/LarpNotch.app/Contents/MacOS/LarpNotch --uninstall && rm -rf /Applications/LarpNotch.app
+```
+
+(Or click **Service → Uninstall…** inside `LarpNotch.app` and drag `LarpNotch.app` to the Trash.)
+
+## How It Works
+
+LarpNotch ships as three components bundled inside `LarpNotch.app`:
+
+1. **`LarpNotch.app` (Menu Bar UI & Setup Helper)** — SwiftUI Control Center panel that edits `~/.config/larpnotch.json` (mirrored to `/tmp/larpnotch.json` for sandboxed hosts), posts Darwin reload notifications (`com.local.larpnotch.reload`), and performs self-contained `--install` / `--uninstall` setup without external scripts.
+2. **`LarpNotchDaemon` (LaunchDaemon)** — Lightweight background watchdog installed at `/Library/Application Support/LarpNotch/LarpNotchDaemon`. When enabled, it attaches `LarpNotch.dylib` to `com.apple.MenuBarAgent` and `com.apple.campo` (`Siri AI`) via `launchctl debug` + `kickstart`, with crash-loop backoff protection. When disabled, it restarts both services cleanly in stock mode.
+3. **`LarpNotch.dylib` (Runtime Hooks)** — Process-gated constructor (`src/Entry.m`) that only activates in explicitly matched hosts:
+   - **`MenuBarAgent`**: Hooks `NSScreen` safe-aperture HUD geometry (`src/ScreenHooks.m`), Swift `SystemApertureMetricsRequest` expanded widths (`src/ExpandedWidth.m`), bezel-docked concave ears and floating bubble separation (`src/CornerHooks.m`), and optional bottom screen corner overlays (`src/ScreenCornerOverlay.m`).
+   - **`Siri AI`**: Adjusts Spotlight / Siri notch presentation (`src/SpotlightHooks.m`) when toggled on.
+   - **`MediaRemoteUIService`**: Strictly verifies the exact expected 5-instruction `286.0` constant sequence in `NowPlayingUI` before patching (`src/NowPlayingHooks.m`), safely no-oping with a clear log on unrecognized macOS builds.
+   - **`WindowServer` (strictly opt-in)**: Never loaded automatically and defaults to `bottomCornersNative: false`. Only activates if the user explicitly copies and runs the opt-in attach command from **Service → WindowServer** (`src/WindowServerHooks.m`).
+
 ## GitHub releases
 
 [Release Build](.github/workflows/release.yml) runs on pushes to `main`. Each commit in a push gets its own [macOS build and tests](.github/workflows/release-commit.yml). A failed build skips that commit’s release and leaves the others running.
@@ -53,32 +137,9 @@ Each release uses the tag `build-<first 12 characters of the commit SHA>` and in
 
 For pushes larger than the [GitHub Actions matrix limit](https://docs.github.com/en/actions/reference/limits) of 256 commits, split the push into smaller batches. The workflow stops before publishing if the push exceeds that limit.
 
-## Build & Run
-
-```sh
-make
-make test
-open build/LarpNotch.app
-```
-
-`make` builds the self-contained `build/LarpNotch.app` bundle containing `LarpNotch.dylib` and `LarpNotchDaemon` inside `Contents/Resources/`.
-
-To install `LarpNotch.app` into `/Applications` and set up persistence from the app:
-1. Copy `build/LarpNotch.app` to `/Applications/LarpNotch.app` (or run `make install`).
-2. Open **LarpNotch** and click **Set Up…** under **Service** (no terminal scripts required).
-3. Use the **Enable LarpNotch** toggle to turn LarpNotch on or off persistently across restarts and reboots.
-
-Preferences are stored in `~/.config/larpnotch.json` (see `larpnotch.example.json`).
-
 ## Floating bubble rendering
 
 With **Float Bubbles** and **Dock to Bezel** enabled, LarpNotch disables the shared blur that joins the two HUD backgrounds. This removes the liquid connection during separation. The original blur returns when floating mode is off or the second pill leaves the group.
-
-<p align="center">
-  <img src="docs/images/notch-floating-bubble.png" alt="Docked Live Activity with a detached floating secondary bubble" width="600">
-  <br>
-  <sub>Docked Live Activity with detached floating bubble</sub>
-</p>
 
 Run `make test-bubble-render` on a Mac with Metal to compare two offscreen Core Animation scenes. The test uses separate pill and bubble layers with an 8-point gap and holds the primary corner at its full radius to reproduce the transition. It checks that the control joins, the floating version stays separated, both shapes remain visible during motion, and replacement filters are restored. It does not capture the screen or restart any services.
 

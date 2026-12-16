@@ -670,7 +670,7 @@ void NIUpdateWindowServerConfig(NIConfig config, os_log_t log) {
 }
 
 BOOL NIInstallWindowServerHooks(NIConfig config, os_log_t log) {
-    gWSLog = log ?: os_log_create("com.local.notchisland", "WindowServer");
+    gWSLog = log ?: os_log_create("com.local.larpnotch", "WindowServer");
     if (atomic_exchange(&gWSHooksInstalled, true)) {
         NIUpdateWindowServerConfig(config, gWSLog);
         return YES;

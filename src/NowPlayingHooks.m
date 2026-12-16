@@ -169,5 +169,6 @@ BOOL NIInstallNowPlayingHooks(NIConfig config, os_log_t log) {
 __attribute__((visibility("default")))
 BOOL NISetNowPlayingWidth(double width) {
     os_log_t log = os_log_create("com.local.larpnotch", "MediaRemoteUIService");
-    return patchNowPlayingWidth(width, NO, log);
+    const BOOL requireOriginal286 = !atomic_load(&installed);
+    return patchNowPlayingWidth(width, requireOriginal286, log);
 }

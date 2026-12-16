@@ -25,9 +25,13 @@ int main(int argc, const char *argv[]) {
         os_log_t log = os_log_create("com.local.larpnotch", "NowPlayingHookTests");
         NIConfig cfg = NI_DEFAULT_CONFIG;
 
-        // Without NowPlayingUI loaded, hook must safely no-op.
+        // Without NowPlayingUI loaded, both install and live update must safely no-op.
         if (NIInstallNowPlayingHooks(cfg, log)) {
             fprintf(stderr, "FAIL: expected NO when NowPlayingUI is not loaded\n");
+            return 1;
+        }
+        if (NISetNowPlayingWidth(366.0)) {
+            fprintf(stderr, "FAIL: expected NISetNowPlayingWidth NO when NowPlayingUI is not loaded\n");
             return 1;
         }
 

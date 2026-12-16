@@ -23,7 +23,15 @@ private let kStatusNotificationName = "com.local.larpnotch.menubaragent.pid"
 private let kSiriStatusNotificationName = "com.local.larpnotch.siriai.pid"
 private let kDaemonNotificationName = "com.local.larpnotch.daemon.pid"
 private let kWindowServerStatusNotificationName = "com.local.notchisland.windowserver.pid"
-private let kWindowServerAttachCommand = "sudo cp /tmp/NotchIsland.dylib /Library/GPUBundles/NotchIsland.dylib && sudo chmod 755 /Library/GPUBundles/NotchIsland.dylib && sudo lldb -p $(pgrep -x WindowServer) -b -o 'expr (void*)dlopen(\"/Library/GPUBundles/NotchIsland.dylib\", 2)' -o 'detach'"
+private let kWindowServerAttachCommand = "sudo cp \"/Library/Application Support/LarpNotch/LarpNotch.dylib\" /Library/GPUBundles/LarpNotch.dylib && sudo chmod 755 /Library/GPUBundles/LarpNotch.dylib && sudo lldb -p $(pgrep -x WindowServer) -b -o 'expr (void*)dlopen(\"/Library/GPUBundles/LarpNotch.dylib\", 2)' -o 'detach'"
+private let kStagedTmpDylibPaths = [
+    "/tmp/NotchIsland.dylib",
+    "/tmp/LarpNotch.dylib",
+]
+private let kWindowServerBundleDylibPaths = [
+    "/Library/GPUBundles/LarpNotch.dylib",
+    "/Library/GPUBundles/NotchIsland.dylib",
+]
 
 private let kLegacyDaemonLabels = [
     "com.local.larpisland.daemon",
@@ -426,7 +434,8 @@ private enum PrivilegedSetup {
 
         try? FileManager.default.removeItem(atPath: kDaemonPlistPath)
         try? FileManager.default.removeItem(atPath: kSupportDir)
-        for path in kLegacyPaths {
+        try? FileManager.default.removeItem(atPath: kSandboxMirrorPath)
+        for path in kLegacyPaths + kStagedTmpDylibPaths + kWindowServerBundleDylibPaths {
             try? FileManager.default.removeItem(atPath: path)
         }
 
@@ -441,6 +450,7 @@ private enum PrivilegedSetup {
             _ = runTool("/bin/launchctl", ["kickstart", "-kp", "gui/\(user.uid)/com.apple.MenuBarAgent"])
             _ = runTool("/bin/launchctl", ["kickstart", "-kp", "gui/\(user.uid)/com.apple.campo"])
         }
+        _ = runTool("/usr/bin/killall", ["MediaRemoteUIService"])
     }
 
     private static func atomicInstallBinary(from src: String, to dst: String) throws {
@@ -529,6 +539,7 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var saveError: String?
     @Published var setupError: String?
     @Published var isRestarting: Bool = false
+    @Published var isReverting: Bool = false
     @Published var isRunningSetup: Bool = false
     @Published var spotlightSiriInNotch: Bool = false {
         didSet {
@@ -547,6 +558,7 @@ final class SettingsStore: ObservableObject {
     private var wsNotifyToken: Int32 = 0
     private var hasWSNotifyToken: Bool = false
     private var suppressAutoSave: Bool = false
+    private var lastPersistedConfig: LarpNotchConfig = .defaults
 
     var isDaemonRunning: Bool {
         serviceState.daemonPID != nil
@@ -555,7 +567,9 @@ final class SettingsStore: ObservableObject {
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
         self.configURL = home.appendingPathComponent(".config/larpnotch.json")
-        self.config = Self.loadFromDisk(url: self.configURL)
+        let loaded = Self.loadFromDisk(url: self.configURL)
+        self.config = loaded
+        self.lastPersistedConfig = loaded
         self.suppressAutoSave = true
         self.spotlightSiriInNotch = Self.readSpotlightSiriInNotch()
         self.suppressAutoSave = false
@@ -625,7 +639,7 @@ final class SettingsStore: ObservableObject {
     }
 
     func handleEnabledChanged(_ isEnabled: Bool) {
-        guard !suppressAutoSave else { return }
+        guard !suppressAutoSave, config != lastPersistedConfig else { return }
         saveWorkItem?.cancel()
         let snapshot = config
         persistAndNotify(snapshot, customMessage: isDaemonRunning
@@ -677,7 +691,7 @@ final class SettingsStore: ObservableObject {
     }
 
     func scheduleSave() {
-        guard !suppressAutoSave else { return }
+        guard !suppressAutoSave, config != lastPersistedConfig else { return }
         saveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.flushPendingSave()
@@ -692,6 +706,10 @@ final class SettingsStore: ObservableObject {
         persistAndNotify(config)
     }
 
+    var hasStagedTmpDylib: Bool {
+        kStagedTmpDylibPaths.contains { FileManager.default.fileExists(atPath: $0) }
+    }
+
     func resetToDefaults() {
         saveWorkItem?.cancel()
         suppressAutoSave = true
@@ -700,6 +718,80 @@ final class SettingsStore: ObservableObject {
         persistAndNotify(config, customMessage: "Reset to defaults")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.refreshStatus()
+        }
+    }
+
+    func revertAndUnload(removeStagedDylib: Bool = false) {
+        guard !isReverting, !isRunningSetup else { return }
+        isReverting = true
+        saveWorkItem?.cancel()
+
+        // Disable LarpNotch first so LarpNotchDaemon does not re-inject on its watchdog tick
+        // and any opt-in WindowServer hook immediately turns inactive.
+        if config.enabled {
+            suppressAutoSave = true
+            config.enabled = false
+            suppressAutoSave = false
+        }
+        persistAndNotify(config, customMessage: "Reverting & unloading LarpNotch…")
+
+        let uid = getuid()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var removedStaged = false
+            var stagedError: String?
+            if removeStagedDylib {
+                for path in kStagedTmpDylibPaths where FileManager.default.fileExists(atPath: path) {
+                    do {
+                        try FileManager.default.removeItem(atPath: path)
+                        removedStaged = true
+                    } catch {
+                        stagedError = error.localizedDescription
+                    }
+                }
+            }
+
+            // Reset notify state where permitted before restarting processes cleanly.
+            for name in [kStatusNotificationName, kSiriStatusNotificationName] + kLegacyNotifyKeys {
+                var tok: Int32 = 0
+                if liNotifyRegisterCheck(name, &tok) == 0 {
+                    _ = liNotifySetState(tok, 0)
+                    _ = liNotifyPost(name)
+                }
+            }
+
+            let runSilent: (String, [String]) -> Int32 = { execPath, args in
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: execPath)
+                proc.arguments = args
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                guard (try? proc.run()) != nil else { return -1 }
+                proc.waitUntilExit()
+                return proc.terminationStatus
+            }
+
+            let menuBarRC = runSilent("/bin/launchctl", ["kickstart", "-kp", "gui/\(uid)/com.apple.MenuBarAgent"])
+            _ = runSilent("/bin/launchctl", ["kickstart", "-kp", "gui/\(uid)/com.apple.campo"])
+            _ = runSilent("/usr/bin/killall", ["MediaRemoteUIService"])
+
+            let message: String
+            if let stagedError {
+                message = "Reverted, but could not remove staged dylib: \(stagedError)"
+            } else if menuBarRC != 0 {
+                message = "Revert finished (MenuBarAgent restart exit \(menuBarRC))"
+            } else if removedStaged {
+                message = "Reverted, unloaded & removed staged dylib"
+            } else {
+                message = "Reverted & unloaded cleanly"
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                guard let self else { return }
+                self.isReverting = false
+                self.status = .notLoaded(menuBarPID: Self.currentMenuBarAgentPID())
+                self.statusMessage = message
+                self.refreshStatus()
+            }
         }
     }
 
@@ -919,6 +1011,7 @@ final class SettingsStore: ObservableObject {
                 nil,
                 true
             )
+            lastPersistedConfig = cfg
             saveError = nil
             statusMessage = customMessage ?? "Saved & applied live"
         } catch {

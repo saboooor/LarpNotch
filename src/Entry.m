@@ -82,7 +82,7 @@ static void NIStart(void) {
     if (isWindowServer) {
         // Strictly isolated WindowServer path: zero AppKit UI calls.
         @autoreleasepool {
-            os_log_t log = os_log_create("com.local.notchisland", "WindowServer");
+            os_log_t log = os_log_create("com.local.larpnotch", "WindowServer");
             os_log(log, "LarpNotch loaded in WindowServer, pid=%d", getpid());
             NIConfig config = loadConfig(log);
             NIInstallWindowServerHooks(config, log);

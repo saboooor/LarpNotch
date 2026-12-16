@@ -19,8 +19,10 @@ APP_SOURCES := app/LarpNotchApp.swift app/ControlCenterView.swift
 APP_BIN := $(APP)/Contents/MacOS/LarpNotch
 APP_RES := $(APP)/Contents/Resources
 SDK_VER := $(shell xcrun --sdk macosx --show-sdk-version)
+VERSION ?= 1.0.0
+RELEASE_ZIP := build/LarpNotch-v$(VERSION)-arm64e.zip
 
-.PHONY: all app daemon install uninstall clean test test-ci
+.PHONY: all app daemon install uninstall clean test test-ci release
 .DELETE_ON_ERROR:
 all: $(APP)
 
@@ -128,8 +130,13 @@ test-ci: build/ci-tests build/ci-corner-tests build/ci-spotlight-tests build/ci-
 	LARPNOTCH_CONFIG='{}' ./build/ci-layout-tests 366
 	LARPNOTCH_CONFIG='{"nowPlayingWidth":386,"expandedWidth":440}' ./build/ci-layout-tests 386
 
+release: all test test-ci
+	rm -f $(RELEASE_ZIP)
+	ditto -c -k --sequesterRsrc --keepParent $(APP) $(RELEASE_ZIP)
+	shasum -a 256 $(RELEASE_ZIP)
+
 clean:
-	rm -rf $(DYLIB) $(DAEMON) $(APP) build/tests build/width-tests build/width-test.dylib build/width-test.json build/layout-config.o build/layout-tests build/nowplaying-tests build/corner-tests build/spotlight-tests build/screencorner-tests build/windowserver-tests build/ci-tests build/ci-corner-tests build/ci-spotlight-tests build/ci-screencorner-tests build/ci-windowserver-tests build/ci-nowplaying-tests build/ci-layout-config.o build/ci-layout-tests build/bubble-render-tests
+	rm -rf $(DYLIB) $(DAEMON) $(APP) $(RELEASE_ZIP) build/tests build/width-tests build/width-test.dylib build/width-test.json build/layout-config.o build/layout-tests build/nowplaying-tests build/corner-tests build/spotlight-tests build/screencorner-tests build/windowserver-tests build/ci-tests build/ci-corner-tests build/ci-spotlight-tests build/ci-screencorner-tests build/ci-windowserver-tests build/ci-nowplaying-tests build/ci-layout-config.o build/ci-layout-tests build/bubble-render-tests
 
 build/corner-tests: tests/CornerHookTests.m src/CornerHooks.m src/LarpNotch.h Makefile | build
 	$(CC) $(FLAGS) $(filter %.m,$^) $(LIBS) -o $@
