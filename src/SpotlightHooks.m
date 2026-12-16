@@ -19,6 +19,12 @@ typedef struct {
     CGFloat rightMargin;
 } NISpotAttachmentMetrics;
 
+typedef enum {
+    NISpotSDFRolePrimary = 0,   // Glass displacement, fill, or plain/unknown SDF
+    NISpotSDFRoleAuxiliary = 1, // Gradient / contour / specular highlight SDF
+    NISpotSDFRoleShadow = 2,    // Shadow-only or subtractive SDF (never drives ears)
+} NISpotSDFRole;
+
 typedef void (*SpotSetRadiusIMP)(CALayer *, SEL, CGFloat);
 typedef void (*SpotSetCornerRadiiIMP)(CALayer *, SEL, NICACornerRadii);
 typedef NICACornerRadii (*SpotGetCornerRadiiIMP)(CALayer *, SEL);
@@ -31,6 +37,7 @@ typedef void (*SpotSetTransformIMP)(CALayer *, SEL, CATransform3D);
 typedef void (*SpotAddSublayerIMP)(CALayer *, SEL, CALayer *);
 typedef void (*SpotInsertSublayerAtIndexIMP)(CALayer *, SEL, CALayer *, unsigned int);
 typedef void (*SpotSetSublayersIMP)(CALayer *, SEL, NSArray<CALayer *> *);
+typedef void (*SpotRemoveFromSuperlayerIMP)(CALayer *, SEL);
 typedef void (*SpotAddAnimationIMP)(CALayer *, SEL, CAAnimation *, NSString *);
 typedef void (*SpotAddPMIMP)(CALayer *, SEL, id);
 typedef void (*SpotRemPMIMP)(CALayer *, SEL, id);
@@ -56,8 +63,20 @@ typedef void (*SpotWinOrderIMP)(NSWindow *, SEL, NSWindowOrderingMode, NSInteger
     NICACornerRadii origRadii;
     CACornerMask origMaskedCorners;
     id companionRadiiPM;
+}
+@end
+
+@implementation NISpotLayerState
+@end
+
+// Exactly ONE ear overlay CAShapeLayer per FluidWindow, driven by the single primary
+// visible top-bezel-attached CASDFElementLayer (preventing stacked/orphaned ears during
+// Siri listening mode and Spotlight<->Siri transitions).
+@interface NISpotWindowEarState : NSObject {
+@public
     CAShapeLayer *earLayer;
     __weak CALayer *earHost;
+    __weak CALayer *primarySDF;
     CGFloat earWidth;
     CGFloat earHeight;
     CGFloat earCR;
@@ -69,7 +88,7 @@ typedef void (*SpotWinOrderIMP)(NSWindow *, SEL, NSWindowOrderingMode, NSInteger
 }
 @end
 
-@implementation NISpotLayerState
+@implementation NISpotWindowEarState
 @end
 
 @interface NISpotPMBinding : NSObject {
@@ -81,13 +100,13 @@ typedef void (*SpotWinOrderIMP)(NSWindow *, SEL, NSWindowOrderingMode, NSInteger
 @implementation NISpotPMBinding
 @end
 
-@interface NISpotWeakLayerBox : NSObject {
+@interface NISpotWeakWindowBox : NSObject {
 @public
-    __weak CALayer *layer;
+    __weak NSWindow *window;
 }
 @end
 
-@implementation NISpotWeakLayerBox
+@implementation NISpotWeakWindowBox
 @end
 
 static SpotSetRadiusIMP origSetCornerRadius;
@@ -102,6 +121,7 @@ static SpotSetTransformIMP origSetTransform;
 static SpotAddSublayerIMP origAddSublayer;
 static SpotInsertSublayerAtIndexIMP origInsertSublayerAtIndex;
 static SpotSetSublayersIMP origSetSublayers;
+static SpotRemoveFromSuperlayerIMP origRemoveFromSuperlayer;
 static SpotAddAnimationIMP origAddAnimation;
 static SpotAddPMIMP origAddPM;
 static SpotRemPMIMP origRemPM;
@@ -115,6 +135,8 @@ static SpotWinOrderIMP origWinOrderWindow;
 
 static SEL selSetCornerRadii;
 static SEL selCornerRadii;
+static SEL selSDFOperation;
+static SEL selSDFEffect;
 static Class sdfElementClass;
 static os_log_t spotLog;
 static BOOL spotlightSquareEnabled;
@@ -126,12 +148,16 @@ static atomic_bool loggedSquare;
 static atomic_bool loggedSDFSquare;
 static atomic_bool loggedEars;
 static const void *const kSpotStateKey = &kSpotStateKey;
+static const void *const kSpotWindowEarKey = &kSpotWindowEarKey;
 static const void *const kSpotPMBindKey = &kSpotPMBindKey;
-static const void *const kSpotEarHostSDFKey = &kSpotEarHostSDFKey;
+static const void *const kSpotEarHostWindowKey = &kSpotEarHostWindowKey;
 static _Thread_local BOOL inSpotUpdate;
 
 static const CGFloat kSpotTopBleed = 16.0;
 static const char *const kCACornerRadiiType = "{CACornerRadii={CGSize=dd}{CGSize=dd}{CGSize=dd}{CGSize=dd}}";
+
+static void syncPrimarySpotlightEarsForWindow(NSWindow *win, CALayer *updatedSDF,
+                                              id updatedPM, id updatedVal);
 
 static BOOL isZeroRadii(NICACornerRadii r) {
     return r.minXMinY.width == 0.0 && r.minXMinY.height == 0.0 &&
@@ -336,12 +362,6 @@ static NISpotLayerState *stateForLayer(CALayer *layer, BOOL create) {
     if (!st && create) {
         st = [NISpotLayerState new];
         st->origMaskedCorners = layer.maskedCorners;
-        st->earWidth = -1.0;
-        st->earHeight = -1.0;
-        st->earCR = -1.0;
-        st->earLeftR = -1.0;
-        st->earRightR = -1.0;
-        st->earDistTop = -9999.0;
         if (origGetCornerRadii) {
             NICACornerRadii cur = origGetCornerRadii(layer, selCornerRadii);
             st->hadCustomRadii = !isZeroRadii(cur);
@@ -350,6 +370,22 @@ static NISpotLayerState *stateForLayer(CALayer *layer, BOOL create) {
         objc_setAssociatedObject(layer, kSpotStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return st;
+}
+
+static NISpotWindowEarState *windowEarStateForWindow(NSWindow *win, BOOL create) {
+    if (!win) return nil;
+    NISpotWindowEarState *ws = objc_getAssociatedObject(win, kSpotWindowEarKey);
+    if (!ws && create) {
+        ws = [NISpotWindowEarState new];
+        ws->earWidth = -1.0;
+        ws->earHeight = -1.0;
+        ws->earCR = -1.0;
+        ws->earLeftR = -1.0;
+        ws->earRightR = -1.0;
+        ws->earDistTop = -9999.0;
+        objc_setAssociatedObject(win, kSpotWindowEarKey, ws, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return ws;
 }
 
 static CGFloat desiredSpotlightEarRadius(CGFloat cr) {
@@ -363,7 +399,7 @@ static BOOL isAncestorOfLayer(CALayer *ancestor, CALayer *layer) {
     if (!ancestor || !layer) return NO;
     CALayer *cur = layer.superlayer;
     int steps = 0;
-    while (cur && steps < 16) {
+    while (cur && steps < 48) {
         if (cur == ancestor) return YES;
         cur = cur.superlayer;
         steps++;
@@ -371,10 +407,57 @@ static BOOL isAncestorOfLayer(CALayer *ancestor, CALayer *layer) {
     return NO;
 }
 
-static CALayer *earHostForSDFElement(CALayer *sdfLayer, NISpotLayerState *st) {
+static BOOL isAncestorOfAnyTrackedSDFInWindow(CALayer *ancestor, NSWindow *win) {
+    if (!ancestor || !win || !trackedLayers) return NO;
+    for (CALayer *layer in [trackedLayers allObjects]) {
+        if (!isSDFElementLayer(layer)) continue;
+        if (isAncestorOfLayer(ancestor, layer) && hostingWindowForLayer(layer, NULL, NULL) == win)
+            return YES;
+    }
+    return NO;
+}
+
+static NISpotSDFRole sdfRoleForElementLayer(CALayer *sdfLayer) {
+    if (!sdfLayer) return NISpotSDFRolePrimary;
+    if (selSDFOperation && [sdfLayer respondsToSelector:selSDFOperation]) {
+        id (*getOp)(id, SEL) = (id (*)(id, SEL))[sdfLayer methodForSelector:selSDFOperation];
+        id op = getOp ? getOp(sdfLayer, selSDFOperation) : nil;
+        if ([op isKindOfClass:[NSString class]]) {
+            NSString *s = [(NSString *)op lowercaseString];
+            if ([s containsString:@"sub"] || [s containsString:@"diff"] || [s containsString:@"xor"])
+                return NISpotSDFRoleShadow;
+        }
+    }
+    if (selSDFEffect) {
+        CALayer *cur = sdfLayer.superlayer;
+        int steps = 0;
+        while (cur && steps < 10) {
+            const char *cls = class_getName(object_getClass(cur));
+            if (cls && strstr(cls, "SDFLayer") != NULL && [cur respondsToSelector:selSDFEffect]) {
+                id (*getEff)(id, SEL) = (id (*)(id, SEL))[cur methodForSelector:selSDFEffect];
+                id eff = getEff ? getEff(cur, selSDFEffect) : nil;
+                if (eff) {
+                    const char *ecls = class_getName(object_getClass(eff));
+                    if (ecls) {
+                        if (strstr(ecls, "Shadow") != NULL)
+                            return NISpotSDFRoleShadow;
+                        if (strstr(ecls, "Gradient") != NULL || strstr(ecls, "Highlight") != NULL)
+                            return NISpotSDFRoleAuxiliary;
+                    }
+                }
+                break;
+            }
+            cur = cur.superlayer;
+            steps++;
+        }
+    }
+    return NISpotSDFRolePrimary;
+}
+
+static CALayer *earHostForSDFElement(CALayer *sdfLayer, CALayer *cachedHost) {
     if (!sdfLayer) return nil;
-    if (st && st->earHost && isAncestorOfLayer(st->earHost, sdfLayer))
-        return st->earHost;
+    if (cachedHost && isAncestorOfLayer(cachedHost, sdfLayer))
+        return cachedHost;
 
     // Walk up past CASDFLayer / CABackdropLayer / SwiftUI.SDFLayer so the ear CAShapeLayer
     // renders as normal RGBA geometry outside the SDF compositor.
@@ -437,43 +520,81 @@ static BOOL applySpotPMValueToGeometry(NSString *kp, id val, BOOL additive,
             return YES;
         }
     } else if ([kp isEqualToString:@"bounds.size.width"] && [val isKindOfClass:[NSNumber class]]) {
-        CGFloat w = (CGFloat)[(NSNumber *)val doubleValue];
-        if (additive) bounds->size.width += w;
-        else bounds->size.width = w;
+        CGFloat d = [(NSNumber *)val doubleValue];
+        bounds->size.width = additive ? (bounds->size.width + d) : d;
         return YES;
     } else if ([kp isEqualToString:@"bounds.size.height"] && [val isKindOfClass:[NSNumber class]]) {
-        CGFloat h = (CGFloat)[(NSNumber *)val doubleValue];
-        if (additive) bounds->size.height += h;
-        else bounds->size.height = h;
+        CGFloat d = [(NSNumber *)val doubleValue];
+        bounds->size.height = additive ? (bounds->size.height + d) : d;
         return YES;
-    } else if (cr && [kp isEqualToString:@"cornerRadius"] && [val isKindOfClass:[NSNumber class]]) {
-        CGFloat v = (CGFloat)[(NSNumber *)val doubleValue];
-        if (additive) *cr += v;
-        else *cr = v;
+    } else if ([kp isEqualToString:@"cornerRadius"] && [val isKindOfClass:[NSNumber class]]) {
+        CGFloat d = [(NSNumber *)val doubleValue];
+        *cr = additive ? (*cr + d) : d;
         return YES;
-    } else if (cr && [kp isEqualToString:@"cornerRadii"]) {
+    } else if ([kp isEqualToString:@"cornerRadii"]) {
         NICACornerRadii r;
-        if (extractCornerRadii(val, &r) && !isZeroRadii(r)) {
-            CGFloat b = bottomRadiusFromRadii(r);
-            if (additive) *cr += b;
-            else *cr = b;
+        if (extractCornerRadii(val, &r)) {
+            CGFloat br = bottomRadiusFromRadii(r);
+            *cr = additive ? (*cr + br) : br;
             return YES;
         }
-    } else if (opacity && [kp isEqualToString:@"opacity"] && [val isKindOfClass:[NSNumber class]]) {
-        float op = [(NSNumber *)val floatValue];
-        if (additive) *opacity += op;
-        else *opacity = op;
+    } else if ([kp isEqualToString:@"opacity"] && [val isKindOfClass:[NSNumber class]] && opacity) {
+        float d = [(NSNumber *)val floatValue];
+        *opacity = additive ? (*opacity + d) : d;
         return YES;
     }
     return NO;
+}
+
+static float effectiveSingleLayerOpacity(CALayer *layer, id updatedPM, id updatedVal) {
+    if (!layer || layer.hidden) return 0.0f;
+    float op = layer.opacity;
+    SEL modsSel = NSSelectorFromString(@"presentationModifiers");
+    if ([layer respondsToSelector:modsSel]) {
+        NSArray * (*getMods)(id, SEL) = (NSArray * (*)(id, SEL))[layer methodForSelector:modsSel];
+        NSArray *mods = getMods ? getMods(layer, modsSel) : nil;
+        for (id modifier in mods) {
+            id<NISpotPM> pm = (id<NISpotPM>)modifier;
+            if ([pm additive]) continue;
+            if (![[pm keyPath] isEqualToString:@"opacity"]) continue;
+            id val = (modifier == updatedPM && updatedVal) ? updatedVal : [pm value];
+            if ([val isKindOfClass:[NSNumber class]]) op = [(NSNumber *)val floatValue];
+        }
+        for (id modifier in mods) {
+            id<NISpotPM> pm = (id<NISpotPM>)modifier;
+            if (![pm additive]) continue;
+            if (![[pm keyPath] isEqualToString:@"opacity"]) continue;
+            id val = (modifier == updatedPM && updatedVal) ? updatedVal : [pm value];
+            if ([val isKindOfClass:[NSNumber class]]) op += [(NSNumber *)val floatValue];
+        }
+    }
+    if (op < 0.0f) op = 0.0f;
+    if (op > 1.0f) op = 1.0f;
+    return op;
+}
+
+// Walks from `layer` upward, stopping before `stopExclusive` (or through the full chain
+// when `stopExclusive == nil`), returning 0.0f if any layer in the chain is hidden or zero-opacity.
+static float effectiveLayerChainOpacity(CALayer *layer, CALayer *stopExclusive,
+                                        id updatedPM, id updatedVal) {
+    if (!layer) return 0.0f;
+    float total = 1.0f;
+    int steps = 0;
+    for (CALayer *cur = layer; cur && cur != stopExclusive && steps < 48; cur = cur.superlayer, steps++) {
+        float op = effectiveSingleLayerOpacity(cur, updatedPM, updatedVal);
+        total *= op;
+        if (total <= 0.001f) return 0.0f;
+    }
+    return total;
 }
 
 static void effectiveSpotlightGeometry(CALayer *layer, NISpotLayerState *st,
                                        id updatedPM, id updatedVal,
                                        CGRect *outBounds, CGFloat *outCR, float *outOpacity) {
     CGRect effBounds = layer ? layer.bounds : CGRectZero;
-    float effOpacity = layer ? layer.opacity : 0.0f;
     CGFloat effCR = 0.0;
+    float effOpacity = layer ? layer.opacity : 0.0f;
+
     if (st && st->hadCustomRadii && !isZeroRadii(st->origRadii))
         effCR = bottomRadiusFromRadii(st->origRadii);
     else if (layer)
@@ -511,6 +632,39 @@ static void effectiveSpotlightGeometry(CALayer *layer, NISpotLayerState *st,
     if (outBounds) *outBounds = effBounds;
     if (outCR) *outCR = effCR;
     if (outOpacity) *outOpacity = effOpacity;
+}
+
+static void projectSpotlightGeometryToHost(CALayer *sdfLayer, CALayer *host,
+                                           CGRect effBounds, CGFloat effCR,
+                                           CGPoint *outOriginInHost,
+                                           CGFloat *outHostW, CGFloat *outHostH, CGFloat *outHostCR) {
+    CGRect modelBounds = sdfLayer.bounds;
+    CGRect modelInHost = [sdfLayer convertRect:modelBounds toLayer:host];
+    BOOL valid = isfinite(modelInHost.origin.x) && isfinite(modelInHost.origin.y) &&
+                 isfinite(modelInHost.size.width) && isfinite(modelInHost.size.height) &&
+                 modelInHost.size.width > 0.0 && modelInHost.size.height > 0.0;
+    if (!valid) {
+        CGPoint pt = [sdfLayer convertPoint:CGPointZero toLayer:host];
+        if (!isfinite(pt.x) || !isfinite(pt.y)) pt = CGPointZero;
+        if (outOriginInHost) *outOriginInHost = pt;
+        if (outHostW) *outHostW = effBounds.size.width;
+        if (outHostH) *outHostH = effBounds.size.height;
+        if (outHostCR) *outHostCR = effCR;
+        return;
+    }
+
+    CGFloat sx = (modelBounds.size.width > 0.001) ? (modelInHost.size.width / modelBounds.size.width) : 1.0;
+    CGFloat sy = (modelBounds.size.height > 0.001) ? (modelInHost.size.height / modelBounds.size.height) : 1.0;
+    CGPoint ap = sdfLayer.anchorPoint;
+    CGFloat dw = effBounds.size.width - modelBounds.size.width;
+    CGFloat dh = effBounds.size.height - modelBounds.size.height;
+
+    if (outOriginInHost)
+        *outOriginInHost = CGPointMake(modelInHost.origin.x - dw * ap.x * sx,
+                                       modelInHost.origin.y - dh * ap.y * sy);
+    if (outHostW) *outHostW = fmax(0.0, effBounds.size.width * sx);
+    if (outHostH) *outHostH = fmax(0.0, effBounds.size.height * sy);
+    if (outHostCR) *outHostCR = fmax(0.0, effCR * fmin(sx, sy));
 }
 
 static CGFloat hardwareNotchEarScaleForSpotlight(NSWindow *win, CGFloat w, CGFloat visibleH) {
@@ -633,139 +787,247 @@ static CGPathRef createSpotlightEarsPath(CGFloat w, CGFloat h, CGFloat leftR, CG
     return p;
 }
 
-static void hideSpotlightEars(NISpotLayerState *st) {
-    if (!st || !st->earLayer) return;
+static void hideWindowSpotlightEars(NISpotWindowEarState *ws) {
+    if (!ws) return;
+    ws->primarySDF = nil;
+    if (ws->earHost) {
+        objc_setAssociatedObject(ws->earHost, kSpotEarHostWindowKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ws->earHost = nil;
+    }
+    if (!ws->earLayer) return;
     BOOL prev = inSpotUpdate;
     inSpotUpdate = YES;
-    [st->earLayer removeAllAnimations];
+    [ws->earLayer removeAllAnimations];
     if (origSetHidden)
-        origSetHidden(st->earLayer, @selector(setHidden:), YES);
+        origSetHidden(ws->earLayer, @selector(setHidden:), YES);
     else
-        st->earLayer.hidden = YES;
+        ws->earLayer.hidden = YES;
     inSpotUpdate = prev;
 }
 
-static void syncSpotlightEarsForLayer(CALayer *sdfLayer, NISpotLayerState *st,
-                                      const NISpotAttachmentMetrics *metrics,
-                                      id updatedPM, id updatedVal) {
-    if (!sdfLayer || !st || !isSDFElementLayer(sdfLayer)) return;
+typedef struct {
+    __unsafe_unretained CALayer *layer;
+    __unsafe_unretained CALayer *host;
+    NISpotAttachmentMetrics metrics;
+    NISpotSDFRole role;
+    BOOL isFlush;
+    BOOL isOpaque;
+    BOOL flipped;
+    CGPoint originInHost;
+    CGFloat hostW;
+    CGFloat hostH;
+    CGFloat hostCR;
+    CGFloat leftR;
+    CGFloat rightR;
+    float fullOpacity;
+} NISpotEarCandidate;
 
-    CGRect effBounds = CGRectZero;
-    CGFloat effCR = 0.0;
-    float effOpacity = 0.0f;
-    effectiveSpotlightGeometry(sdfLayer, st, updatedPM, updatedVal, &effBounds, &effCR, &effOpacity);
+static BOOL candidateBeatsBest(const NISpotEarCandidate *cand, const NISpotEarCandidate *best,
+                               CALayer *currentPrimary) {
+    if (!best->layer) return YES;
+    if (cand->isFlush != best->isFlush) return cand->isFlush;
+    if (cand->role != best->role) return cand->role < best->role;
+    if (cand->isOpaque != best->isOpaque) return cand->isOpaque;
 
-    BOOL flipped = isSpotlightLayerFlipped(sdfLayer);
-    CGFloat leftR = 0.0, rightR = 0.0;
-    computeSpotlightEarRadii(metrics->window, effBounds.size.width, effBounds.size.height, effCR,
-                             metrics->distFromScreenTop, metrics->leftMargin, metrics->rightMargin,
-                             flipped, &leftR, &rightR);
+    // Slight hysteresis (0.5 pt) for the already-active primary layer prevents flicker
+    // between equal-sized concentric SDF siblings.
+    CGFloat candW = cand->hostW + (cand->layer == currentPrimary ? 0.5 : 0.0);
+    CGFloat bestW = best->hostW + (best->layer == currentPrimary ? 0.5 : 0.0);
+    if (fabs(candW - bestW) > 0.25) return candW > bestW;
 
-    BOOL shouldShow = spotlightSquareEnabled && !sdfLayer.hidden && effOpacity > 0.001f &&
-                      effBounds.size.width >= 1.0 && effBounds.size.height >= 1.0 &&
-                      (leftR > 0.01 || rightR > 0.01);
-    if (!shouldShow) {
-        hideSpotlightEars(st);
+    if (fabs(cand->hostH - best->hostH) > 0.25) return cand->hostH > best->hostH;
+
+    CGFloat candDist = fabs(cand->metrics.distFromScreenTop);
+    CGFloat bestDist = fabs(best->metrics.distFromScreenTop);
+    if (fabs(candDist - bestDist) > 0.1) return candDist < bestDist;
+
+    return cand->layer == currentPrimary;
+}
+
+static void syncPrimarySpotlightEarsForWindow(NSWindow *win, CALayer *updatedSDF,
+                                              id updatedPM, id updatedVal) {
+    if (!isFluidWindow(win)) return;
+    NISpotWindowEarState *existingWS = windowEarStateForWindow(win, NO);
+    if (!spotlightSquareEnabled) {
+        hideWindowSpotlightEars(existingWS);
         return;
     }
 
-    CALayer *host = earHostForSDFElement(sdfLayer, st);
-    if (!host) {
-        hideSpotlightEars(st);
+    NSMutableArray<CALayer *> *candidates = [NSMutableArray array];
+    if (trackedLayers) {
+        for (CALayer *layer in [trackedLayers allObjects]) {
+            if (isSDFElementLayer(layer))
+                [candidates addObject:layer];
+        }
+    }
+    if (updatedSDF && isSDFElementLayer(updatedSDF) && ![candidates containsObject:updatedSDF])
+        [candidates addObject:updatedSDF];
+
+    CALayer *currentPrimary = existingWS ? existingWS->primarySDF : nil;
+    CALayer *currentHost = existingWS ? existingWS->earHost : nil;
+
+    NISpotEarCandidate best = {0};
+    for (CALayer *sdfLayer in candidates) {
+        NISpotSDFRole role = sdfRoleForElementLayer(sdfLayer);
+        if (role == NISpotSDFRoleShadow) continue;
+
+        NISpotAttachmentMetrics m = {0};
+        if (!measureLayerTopBezelAttachment(sdfLayer, &m) || m.window != win)
+            continue;
+
+        float fullOpacity = effectiveLayerChainOpacity(sdfLayer, nil, updatedPM, updatedVal);
+        if (fullOpacity <= 0.001f) continue;
+
+        NISpotLayerState *st = stateForLayer(sdfLayer, NO);
+        CGRect effBounds = CGRectZero;
+        CGFloat effCR = 0.0;
+        effectiveSpotlightGeometry(sdfLayer, st,
+                                   (sdfLayer == updatedSDF ? updatedPM : nil),
+                                   (sdfLayer == updatedSDF ? updatedVal : nil),
+                                   &effBounds, &effCR, NULL);
+
+        CALayer *host = earHostForSDFElement(sdfLayer, (sdfLayer == currentPrimary) ? currentHost : nil);
+        if (!host) continue;
+
+        CGPoint originInHost = CGPointZero;
+        CGFloat hostW = 0.0, hostH = 0.0, hostCR = 0.0;
+        projectSpotlightGeometryToHost(sdfLayer, host, effBounds, effCR,
+                                       &originInHost, &hostW, &hostH, &hostCR);
+        if (hostW < 150.0 || hostH < 24.0) continue;
+
+        BOOL flipped = isSpotlightLayerFlipped(sdfLayer);
+        CGFloat leftR = 0.0, rightR = 0.0;
+        computeSpotlightEarRadii(win, hostW, hostH, hostCR,
+                                 m.distFromScreenTop, m.leftMargin, m.rightMargin,
+                                 flipped, &leftR, &rightR);
+        if (leftR <= 0.01 && rightR <= 0.01) continue;
+
+        NISpotEarCandidate cand = {
+            .layer = sdfLayer,
+            .host = host,
+            .metrics = m,
+            .role = role,
+            .isFlush = (m.distFromScreenTop >= -3.0 && m.distFromScreenTop <= 6.0),
+            .isOpaque = (fullOpacity >= 0.95f),
+            .flipped = flipped,
+            .originInHost = originInHost,
+            .hostW = hostW,
+            .hostH = hostH,
+            .hostCR = hostCR,
+            .leftR = leftR,
+            .rightR = rightR,
+            .fullOpacity = fullOpacity,
+        };
+        if (candidateBeatsBest(&cand, &best, currentPrimary))
+            best = cand;
+    }
+
+    if (!best.layer || !best.host) {
+        hideWindowSpotlightEars(existingWS);
         return;
     }
 
+    NISpotWindowEarState *ws = existingWS ?: windowEarStateForWindow(win, YES);
     BOOL prev = inSpotUpdate;
     inSpotUpdate = YES;
 
     BOOL newlyCreated = NO;
-    if (!st->earLayer) {
+    if (!ws->earLayer) {
         CGColorRef black = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 1.0);
-        st->earLayer = [CAShapeLayer layer];
-        st->earLayer.name = @"LarpNotchSpotlightEars";
-        st->earLayer.anchorPoint = CGPointZero;
-        st->earLayer.masksToBounds = NO;
-        st->earLayer.fillColor = black;
-        st->earLayer.actions = spotEarNoActionsDict();
+        ws->earLayer = [CAShapeLayer layer];
+        ws->earLayer.name = @"LarpNotchSpotlightEars";
+        ws->earLayer.anchorPoint = CGPointZero;
+        ws->earLayer.masksToBounds = NO;
+        ws->earLayer.fillColor = black;
+        ws->earLayer.actions = spotEarNoActionsDict();
         CGColorRelease(black);
         newlyCreated = YES;
     }
 
-    st->earHost = host;
-    NISpotWeakLayerBox *box = [NISpotWeakLayerBox new];
-    box->layer = sdfLayer;
-    objc_setAssociatedObject(host, kSpotEarHostSDFKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    if (st->earLayer.superlayer != host) {
-        if (origAddSublayer)
-            origAddSublayer(host, @selector(addSublayer:), st->earLayer);
-        else
-            [host addSublayer:st->earLayer];
+    if (ws->primarySDF != best.layer) {
+        [ws->earLayer removeAllAnimations];
+        ws->primarySDF = best.layer;
     }
 
-    CGPoint originInHost = [sdfLayer convertPoint:CGPointZero toLayer:host];
-    if (!isfinite(originInHost.x) || !isfinite(originInHost.y))
-        originInHost = CGPointZero;
+    if (ws->earHost != best.host) {
+        if (ws->earHost)
+            objc_setAssociatedObject(ws->earHost, kSpotEarHostWindowKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ws->earHost = best.host;
+    }
+    NISpotWeakWindowBox *box = [NISpotWeakWindowBox new];
+    box->window = win;
+    objc_setAssociatedObject(best.host, kSpotEarHostWindowKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    BOOL geomChanged = (st->earFlipped != flipped ||
-                        fabs(st->earWidth - effBounds.size.width) > 0.001 ||
-                        fabs(st->earHeight - effBounds.size.height) > 0.001 ||
-                        fabs(st->earCR - effCR) > 0.001 ||
-                        fabs(st->earLeftR - leftR) > 0.001 ||
-                        fabs(st->earRightR - rightR) > 0.001 ||
-                        fabs(st->earDistTop - metrics->distFromScreenTop) > 0.001 ||
-                        fabs(st->earOriginInHost.x - originInHost.x) > 0.001 ||
-                        fabs(st->earOriginInHost.y - originInHost.y) > 0.001 ||
-                        !st->earLayer.path);
+    if (ws->earLayer.superlayer != best.host) {
+        if (origAddSublayer)
+            origAddSublayer(best.host, @selector(addSublayer:), ws->earLayer);
+        else
+            [best.host addSublayer:ws->earLayer];
+    }
+
+    BOOL geomChanged = (ws->earFlipped != best.flipped ||
+                        fabs(ws->earWidth - best.hostW) > 0.001 ||
+                        fabs(ws->earHeight - best.hostH) > 0.001 ||
+                        fabs(ws->earCR - best.hostCR) > 0.001 ||
+                        fabs(ws->earLeftR - best.leftR) > 0.001 ||
+                        fabs(ws->earRightR - best.rightR) > 0.001 ||
+                        fabs(ws->earDistTop - best.metrics.distFromScreenTop) > 0.001 ||
+                        fabs(ws->earOriginInHost.x - best.originInHost.x) > 0.001 ||
+                        fabs(ws->earOriginInHost.y - best.originInHost.y) > 0.001 ||
+                        !ws->earLayer.path);
 
     if (geomChanged) {
-        st->earFlipped = flipped;
-        st->earWidth = effBounds.size.width;
-        st->earHeight = effBounds.size.height;
-        st->earCR = effCR;
-        st->earLeftR = leftR;
-        st->earRightR = rightR;
-        st->earDistTop = metrics->distFromScreenTop;
-        st->earOriginInHost = originInHost;
+        ws->earFlipped = best.flipped;
+        ws->earWidth = best.hostW;
+        ws->earHeight = best.hostH;
+        ws->earCR = best.hostCR;
+        ws->earLeftR = best.leftR;
+        ws->earRightR = best.rightR;
+        ws->earDistTop = best.metrics.distFromScreenTop;
+        ws->earOriginInHost = best.originInHost;
 
-        CGRect earBounds = CGRectMake(0.0, 0.0, effBounds.size.width, effBounds.size.height);
+        CGRect earBounds = CGRectMake(0.0, 0.0, best.hostW, best.hostH);
         if (origSetBounds)
-            origSetBounds(st->earLayer, @selector(setBounds:), earBounds);
+            origSetBounds(ws->earLayer, @selector(setBounds:), earBounds);
         else
-            st->earLayer.bounds = earBounds;
+            ws->earLayer.bounds = earBounds;
 
         if (origSetPosition)
-            origSetPosition(st->earLayer, @selector(setPosition:), originInHost);
+            origSetPosition(ws->earLayer, @selector(setPosition:), best.originInHost);
         else
-            st->earLayer.position = originInHost;
+            ws->earLayer.position = best.originInHost;
 
-        CGPathRef path = createSpotlightEarsPath(effBounds.size.width, effBounds.size.height,
-                                                 leftR, rightR, metrics->distFromScreenTop, flipped);
-        st->earLayer.path = path;
+        CGPathRef path = createSpotlightEarsPath(best.hostW, best.hostH,
+                                                 best.leftR, best.rightR,
+                                                 best.metrics.distFromScreenTop, best.flipped);
+        ws->earLayer.path = path;
         if (path) CGPathRelease(path);
     }
 
-    if (fabsf(st->earLayer.opacity - effOpacity) > 0.001f) {
+    // Apply only the opacity of layers strictly below `host` so we don't double-multiply
+    // opacity that CoreAnimation already inherits from `host` and its ancestors.
+    float relOpacity = effectiveLayerChainOpacity(best.layer, best.host, updatedPM, updatedVal);
+    if (fabsf(ws->earLayer.opacity - relOpacity) > 0.001f) {
         if (origSetOpacity)
-            origSetOpacity(st->earLayer, @selector(setOpacity:), effOpacity);
+            origSetOpacity(ws->earLayer, @selector(setOpacity:), relOpacity);
         else
-            st->earLayer.opacity = effOpacity;
+            ws->earLayer.opacity = relOpacity;
     }
 
     if (origSetHidden)
-        origSetHidden(st->earLayer, @selector(setHidden:), NO);
+        origSetHidden(ws->earLayer, @selector(setHidden:), NO);
     else
-        st->earLayer.hidden = NO;
+        ws->earLayer.hidden = NO;
 
     inSpotUpdate = prev;
 
     if (newlyCreated && !atomic_load(&loggedEars) && !atomic_exchange(&loggedEars, true)) {
         os_log(spotLog,
-               "Attached concave bezel ears on Spotlight %{public}s (host=%{public}s bounds=%.1fx%.1f cr=%.1f earR=(%.1f,%.1f) margin=(%.1f,%.1f))",
-               class_getName(object_getClass(sdfLayer)),
-               class_getName(object_getClass(host)),
-               effBounds.size.width, effBounds.size.height, effCR, leftR, rightR,
-               metrics->leftMargin, metrics->rightMargin);
+               "Attached unified concave bezel ears on Spotlight %{public}s (host=%{public}s bounds=%.1fx%.1f cr=%.1f earR=(%.1f,%.1f) margin=(%.1f,%.1f))",
+               class_getName(object_getClass(best.layer)),
+               class_getName(object_getClass(best.host)),
+               best.hostW, best.hostH, best.hostCR, best.leftR, best.rightR,
+               best.metrics.leftMargin, best.metrics.rightMargin);
     }
 }
 
@@ -799,53 +1061,58 @@ static void syncCompanionRadiiPM(CALayer *layer, NISpotLayerState *st, CGFloat r
     }
 }
 
-static void restoreLayerTopCorners(CALayer *layer) {
+static void restoreLayerTopCorners(CALayer *layer, BOOL deferEarSync) {
     if (!layer) return;
     NISpotLayerState *st = stateForLayer(layer, NO);
-    if (!st) return;
+    BOOL wasSquared = st && st->squared;
 
-    hideSpotlightEars(st);
-    if (!st->squared) return;
+    if (st && st->squared) {
+        BOOL prev = inSpotUpdate;
+        inSpotUpdate = YES;
+        st->squared = NO;
+        syncCompanionRadiiPM(layer, st, 0.0, NO);
+        [layer removeAnimationForKey:@"LarpNotchCornerRadiiSync"];
 
-    BOOL prev = inSpotUpdate;
-    inSpotUpdate = YES;
-    st->squared = NO;
-    syncCompanionRadiiPM(layer, st, 0.0, NO);
-    [layer removeAnimationForKey:@"LarpNotchCornerRadiiSync"];
-
-    if (origSetCornerRadii) {
-        if (st->hadCustomRadii) {
-            origSetCornerRadii(layer, selSetCornerRadii, st->origRadii);
-        } else {
-            // Clear cornerRadii so QuartzCore falls back to scalar cornerRadius.
-            [layer setValue:nil forKey:@"cornerRadii"];
+        if (origSetCornerRadii) {
+            if (st->hadCustomRadii) {
+                origSetCornerRadii(layer, selSetCornerRadii, st->origRadii);
+            } else {
+                // Clear cornerRadii so QuartzCore falls back to scalar cornerRadius.
+                [layer setValue:nil forKey:@"cornerRadii"];
+            }
         }
+        if (origSetMaskedCorners) {
+            CACornerMask allCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
+                                      kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+            CACornerMask restoreMask = st->origMaskedCorners ? st->origMaskedCorners : allCorners;
+            if (layer.maskedCorners != restoreMask)
+                origSetMaskedCorners(layer, @selector(setMaskedCorners:), restoreMask);
+        }
+        inSpotUpdate = prev;
     }
-    if (origSetMaskedCorners) {
-        CACornerMask allCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
-                                  kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
-        CACornerMask restoreMask = st->origMaskedCorners ? st->origMaskedCorners : allCorners;
-        if (layer.maskedCorners != restoreMask)
-            origSetMaskedCorners(layer, @selector(setMaskedCorners:), restoreMask);
+
+    if (!deferEarSync && (wasSquared || isSDFElementLayer(layer))) {
+        NSWindow *win = hostingWindowForLayer(layer, NULL, NULL);
+        if (isFluidWindow(win))
+            syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
     }
-    inSpotUpdate = prev;
 }
 
-static void applySquaredTopCornersIfAttached(CALayer *layer) {
+static void applySquaredTopCornersIfAttachedImpl(CALayer *layer, BOOL deferEarSync) {
     if (!layer || inSpotUpdate) return;
     if (!spotlightSquareEnabled) {
-        restoreLayerTopCorners(layer);
+        restoreLayerTopCorners(layer, deferEarSync);
         return;
     }
     if (!isCandidateSpotlightTopLayer(layer)) {
         if (stateForLayer(layer, NO))
-            restoreLayerTopCorners(layer);
+            restoreLayerTopCorners(layer, deferEarSync);
         return;
     }
 
     NISpotAttachmentMetrics metrics = {0};
     if (!measureLayerTopBezelAttachment(layer, &metrics)) {
-        restoreLayerTopCorners(layer);
+        restoreLayerTopCorners(layer, deferEarSync);
         return;
     }
 
@@ -860,8 +1127,9 @@ static void applySquaredTopCornersIfAttached(CALayer *layer) {
         targetRadii = squaredTopRadiiFromUniform(cr);
     } else {
         // No radius to square right now.
-        if (st->squared) restoreLayerTopCorners(layer);
-        else hideSpotlightEars(st);
+        if (st->squared) restoreLayerTopCorners(layer, deferEarSync);
+        else if (!deferEarSync && isSDFElementLayer(layer) && metrics.window)
+            syncPrimarySpotlightEarsForWindow(metrics.window, nil, nil, nil);
         return;
     }
 
@@ -882,7 +1150,8 @@ static void applySquaredTopCornersIfAttached(CALayer *layer) {
     inSpotUpdate = prev;
 
     if (isSDFElementLayer(layer)) {
-        syncSpotlightEarsForLayer(layer, st, &metrics, nil, nil);
+        if (!deferEarSync && metrics.window)
+            syncPrimarySpotlightEarsForWindow(metrics.window, layer, nil, nil);
         if (!atomic_load(&loggedSDFSquare) && !atomic_exchange(&loggedSDFSquare, true)) {
             os_log(spotLog,
                    "Squared top corners on CASDFElementLayer in %{public}s (bounds=%.1fx%.1f cr=%.1f)",
@@ -898,14 +1167,26 @@ static void applySquaredTopCornersIfAttached(CALayer *layer) {
     }
 }
 
-static void walkAndSyncLayerTree(CALayer *layer, NSMutableSet<CALayer *> *visited) {
+static void applySquaredTopCornersIfAttached(CALayer *layer) {
+    applySquaredTopCornersIfAttachedImpl(layer, NO);
+}
+
+static void walkAndSyncLayerTreeImpl(CALayer *layer, NSMutableSet<CALayer *> *visited) {
     if (!layer || [visited containsObject:layer]) return;
     [visited addObject:layer];
     if (isCandidateSpotlightTopLayer(layer) || stateForLayer(layer, NO) != nil)
-        applySquaredTopCornersIfAttached(layer);
+        applySquaredTopCornersIfAttachedImpl(layer, YES);
     NSArray<CALayer *> *subs = [layer.sublayers copy];
     for (CALayer *sub in subs)
-        walkAndSyncLayerTree(sub, visited);
+        walkAndSyncLayerTreeImpl(sub, visited);
+}
+
+static void walkAndSyncLayerTree(CALayer *layer, NSMutableSet<CALayer *> *visited) {
+    if (!layer) return;
+    walkAndSyncLayerTreeImpl(layer, visited);
+    NSWindow *win = hostingWindowForLayer(layer, NULL, NULL);
+    if (isFluidWindow(win))
+        syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
 }
 
 static void niSpotSetCornerRadius(CALayer *self, SEL cmd, CGFloat radius) {
@@ -940,8 +1221,8 @@ static void niSpotSetCornerRadii(CALayer *self, SEL cmd, NICACornerRadii radii) 
                         inSpotUpdate = prev;
                     }
                 }
-                if (isSDFElementLayer(self))
-                    syncSpotlightEarsForLayer(self, st, &metrics, nil, nil);
+                if (isSDFElementLayer(self) && metrics.window)
+                    syncPrimarySpotlightEarsForWindow(metrics.window, self, nil, nil);
                 return;
             }
         }
@@ -964,28 +1245,59 @@ static void niSpotSetMaskedCorners(CALayer *self, SEL cmd, CACornerMask corners)
     origSetMaskedCorners(self, cmd, corners);
 }
 
+static void syncIfAncestorOfPrimarySDF(CALayer *self) {
+    if (!trackedLayers || trackedLayers.count == 0) return;
+    NSWindow *win = hostingWindowForLayer(self, NULL, NULL);
+    if (!isFluidWindow(win)) return;
+    NISpotWindowEarState *ws = windowEarStateForWindow(win, NO);
+    if (ws && ws->primarySDF && isAncestorOfLayer(self, ws->primarySDF))
+        syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
+}
+
 static void niSpotSetBounds(CALayer *self, SEL cmd, CGRect bounds) {
     origSetBounds(self, cmd, bounds);
-    if (!inSpotUpdate)
-        applySquaredTopCornersIfAttached(self);
+    if (!inSpotUpdate) {
+        if (isCandidateSpotlightTopLayer(self) || stateForLayer(self, NO) != nil)
+            applySquaredTopCornersIfAttached(self);
+        else
+            syncIfAncestorOfPrimarySDF(self);
+    }
 }
 
 static void niSpotSetPosition(CALayer *self, SEL cmd, CGPoint pos) {
     origSetPosition(self, cmd, pos);
-    if (!inSpotUpdate)
-        applySquaredTopCornersIfAttached(self);
+    if (!inSpotUpdate) {
+        if (isCandidateSpotlightTopLayer(self) || stateForLayer(self, NO) != nil)
+            applySquaredTopCornersIfAttached(self);
+        else
+            syncIfAncestorOfPrimarySDF(self);
+    }
 }
 
 static void niSpotSetHidden(CALayer *self, SEL cmd, BOOL hidden) {
     origSetHidden(self, cmd, hidden);
-    if (!inSpotUpdate && isSDFElementLayer(self) && stateForLayer(self, NO) != nil)
-        applySquaredTopCornersIfAttached(self);
+    if (!inSpotUpdate) {
+        if (isSDFElementLayer(self) && stateForLayer(self, NO) != nil) {
+            applySquaredTopCornersIfAttached(self);
+        } else if (trackedLayers && trackedLayers.count > 0) {
+            NSWindow *win = hostingWindowForLayer(self, NULL, NULL);
+            if (isFluidWindow(win) && isAncestorOfAnyTrackedSDFInWindow(self, win))
+                syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
+        }
+    }
 }
 
 static void niSpotSetOpacity(CALayer *self, SEL cmd, float opacity) {
     origSetOpacity(self, cmd, opacity);
-    if (!inSpotUpdate && isSDFElementLayer(self) && stateForLayer(self, NO) != nil)
-        applySquaredTopCornersIfAttached(self);
+    if (!inSpotUpdate) {
+        if (isSDFElementLayer(self) && stateForLayer(self, NO) != nil) {
+            applySquaredTopCornersIfAttached(self);
+        } else if (trackedLayers && trackedLayers.count > 0) {
+            NSWindow *win = hostingWindowForLayer(self, NULL, NULL);
+            if (isFluidWindow(win) && isAncestorOfAnyTrackedSDFInWindow(self, win))
+                syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
+        }
+    }
 }
 
 static void niSpotSetTransform(CALayer *self, SEL cmd, CATransform3D transform) {
@@ -1020,18 +1332,53 @@ static void niSpotInsertSublayerAtIndex(CALayer *self, SEL cmd, CALayer *sublaye
 }
 
 static void niSpotSetSublayers(CALayer *self, SEL cmd, NSArray<CALayer *> *sublayers) {
+    NSWindow *affectedWin = nil;
+    if (!inSpotUpdate) {
+        NISpotWeakWindowBox *box = objc_getAssociatedObject(self, kSpotEarHostWindowKey);
+        if (box && box->window) {
+            affectedWin = box->window;
+        } else if (trackedLayers && trackedLayers.count > 0) {
+            NSWindow *w = hostingWindowForLayer(self, NULL, NULL);
+            if (isFluidWindow(w) && windowEarStateForWindow(w, NO) != nil)
+                affectedWin = w;
+        }
+    }
     origSetSublayers(self, cmd, sublayers);
     if (!inSpotUpdate) {
         if (sublayers.count > 0) {
             NSMutableSet<CALayer *> *visited = [NSMutableSet set];
             for (CALayer *sub in [sublayers copy])
-                walkAndSyncLayerTree(sub, visited);
+                walkAndSyncLayerTreeImpl(sub, visited);
+            if (!affectedWin) {
+                NSWindow *w = hostingWindowForLayer(self, NULL, NULL);
+                if (isFluidWindow(w)) affectedWin = w;
+            }
         }
-        // Re-attach Spotlight ear overlay if SwiftUI replaced the host layer's sublayers array.
-        NISpotWeakLayerBox *box = objc_getAssociatedObject(self, kSpotEarHostSDFKey);
-        if (box && box->layer)
-            applySquaredTopCornersIfAttached(box->layer);
+        if (affectedWin && isFluidWindow(affectedWin))
+            syncPrimarySpotlightEarsForWindow(affectedWin, nil, nil, nil);
     }
+}
+
+static void niSpotRemoveFromSuperlayer(CALayer *self, SEL cmd) {
+    NSWindow *affectedWin = nil;
+    if (!inSpotUpdate && self.superlayer && trackedLayers && trackedLayers.count > 0) {
+        NSWindow *w = hostingWindowForLayer(self, NULL, NULL);
+        if (isFluidWindow(w)) {
+            NISpotWindowEarState *ws = windowEarStateForWindow(w, NO);
+            if (ws && (self == ws->primarySDF ||
+                       self == ws->earHost ||
+                       self == ws->earLayer ||
+                       isSDFElementLayer(self) ||
+                       stateForLayer(self, NO) != nil ||
+                       (ws->primarySDF && isAncestorOfLayer(self, ws->primarySDF)) ||
+                       (ws->earHost && isAncestorOfLayer(self, ws->earHost)))) {
+                affectedWin = w;
+            }
+        }
+    }
+    origRemoveFromSuperlayer(self, cmd);
+    if (affectedWin)
+        syncPrimarySpotlightEarsForWindow(affectedWin, nil, nil, nil);
 }
 
 static CAAnimation *buildMirroredCornerRadiiAnimation(CAAnimation *anim, CGFloat fallbackRadius) {
@@ -1125,9 +1472,11 @@ static BOOL isSpotEarMirrorKeyPath(NSString *kp) {
 static void mirrorSpotlightEarAnimation(CALayer *sdfLayer, CAAnimation *anim, NSString *key,
                                         const NISpotAttachmentMetrics *metrics) {
     if (!sdfLayer || !anim || !spotlightSquareEnabled || !isSDFElementLayer(sdfLayer)) return;
-    NISpotLayerState *st = stateForLayer(sdfLayer, NO);
-    if (!st || !st->earLayer || st->earLayer.hidden) return;
+    if (!metrics || !metrics->window) return;
+    NISpotWindowEarState *ws = windowEarStateForWindow(metrics->window, NO);
+    if (!ws || !ws->earLayer || ws->earLayer.hidden || ws->primarySDF != sdfLayer) return;
 
+    NISpotLayerState *st = stateForLayer(sdfLayer, NO);
     CGRect baseBounds = CGRectZero;
     CGFloat baseCR = 0.0;
     float baseOp = 1.0f;
@@ -1172,18 +1521,26 @@ static void mirrorSpotlightEarAnimation(CALayer *sdfLayer, CAAnimation *anim, NS
     if (fromCR < 0.0) fromCR = 0.0;
     if (toCR < 0.0) toCR = 0.0;
 
+    CALayer *host = ws->earHost ?: ws->earLayer.superlayer;
+    CGFloat fromW = fromBounds.size.width, fromH = fromBounds.size.height, fromHostCR = fromCR;
+    CGFloat toW = toBounds.size.width, toH = toBounds.size.height, toHostCR = toCR;
+    if (host) {
+        projectSpotlightGeometryToHost(sdfLayer, host, fromBounds, fromCR, NULL, &fromW, &fromH, &fromHostCR);
+        projectSpotlightGeometryToHost(sdfLayer, host, toBounds, toCR, NULL, &toW, &toH, &toHostCR);
+    }
+
     BOOL flipped = isSpotlightLayerFlipped(sdfLayer);
     CGFloat fromLeftR = 0.0, fromRightR = 0.0, toLeftR = 0.0, toRightR = 0.0;
-    computeSpotlightEarRadii(metrics->window, fromBounds.size.width, fromBounds.size.height, fromCR,
+    computeSpotlightEarRadii(metrics->window, fromW, fromH, fromHostCR,
                              metrics->distFromScreenTop, metrics->leftMargin, metrics->rightMargin,
                              flipped, &fromLeftR, &fromRightR);
-    computeSpotlightEarRadii(metrics->window, toBounds.size.width, toBounds.size.height, toCR,
+    computeSpotlightEarRadii(metrics->window, toW, toH, toHostCR,
                              metrics->distFromScreenTop, metrics->leftMargin, metrics->rightMargin,
                              flipped, &toLeftR, &toRightR);
 
-    CGPathRef fromPath = createSpotlightEarsPath(fromBounds.size.width, fromBounds.size.height,
+    CGPathRef fromPath = createSpotlightEarsPath(fromW, fromH,
                                                  fromLeftR, fromRightR, metrics->distFromScreenTop, flipped);
-    CGPathRef toPath = createSpotlightEarsPath(toBounds.size.width, toBounds.size.height,
+    CGPathRef toPath = createSpotlightEarsPath(toW, toH,
                                                toLeftR, toRightR, metrics->distFromScreenTop, flipped);
     if (fromPath && toPath) {
         CABasicAnimation *pathAnim = [templateAnim copy];
@@ -1195,7 +1552,7 @@ static void mirrorSpotlightEarAnimation(CALayer *sdfLayer, CAAnimation *anim, NS
         NSString *earKey = key ? [@"LarpNotchEarSync." stringByAppendingString:key] : @"LarpNotchEarSync";
         BOOL prev = inSpotUpdate;
         inSpotUpdate = YES;
-        origAddAnimation(st->earLayer, @selector(addAnimation:forKey:), pathAnim, earKey);
+        origAddAnimation(ws->earLayer, @selector(addAnimation:forKey:), pathAnim, earKey);
         inSpotUpdate = prev;
     }
     if (fromPath) CGPathRelease(fromPath);
@@ -1238,13 +1595,22 @@ static BOOL isSpotEarPMKeyPath(NSString *kp) {
 static id processSpotlightPMValue(CALayer *layer, id modifier, id val, BOOL *outChanged) {
     if (outChanged) *outChanged = NO;
     if (!spotlightSquareEnabled || !layer || !modifier || !val) return val;
-    if (!isCandidateSpotlightTopLayer(layer)) return val;
+
+    id<NISpotPM> pm = (id<NISpotPM>)modifier;
+    NSString *kp = [pm keyPath];
+
+    if (!isCandidateSpotlightTopLayer(layer)) {
+        if ([kp isEqualToString:@"opacity"] && trackedLayers && trackedLayers.count > 0) {
+            NSWindow *win = hostingWindowForLayer(layer, NULL, NULL);
+            if (isFluidWindow(win) && isAncestorOfAnyTrackedSDFInWindow(layer, win))
+                syncPrimarySpotlightEarsForWindow(win, nil, modifier, val);
+        }
+        return val;
+    }
 
     NISpotAttachmentMetrics metrics = {0};
     if (!measureLayerTopBezelAttachment(layer, &metrics)) return val;
 
-    id<NISpotPM> pm = (id<NISpotPM>)modifier;
-    NSString *kp = [pm keyPath];
     id result = val;
 
     if (![pm additive]) {
@@ -1263,27 +1629,37 @@ static id processSpotlightPMValue(CALayer *layer, id modifier, id val, BOOL *out
     }
 
     if (isSDFElementLayer(layer) && isSpotEarPMKeyPath(kp)) {
-        NISpotLayerState *st = stateForLayer(layer, YES);
+        stateForLayer(layer, YES);
         if (trackedLayers) [trackedLayers addObject:layer];
-        syncSpotlightEarsForLayer(layer, st, &metrics, modifier, val);
+        if (metrics.window)
+            syncPrimarySpotlightEarsForWindow(metrics.window, layer, modifier, val);
     }
 
     return result;
 }
 
 static void niSpotAddPM(CALayer *self, SEL cmd, id modifier) {
-    if (!inSpotUpdate && modifier && isCandidateSpotlightTopLayer(self)) {
-        NISpotPMBinding *b = [NISpotPMBinding new];
-        b->layer = self;
-        objc_setAssociatedObject(modifier, kSpotPMBindKey, b, OBJC_ASSOCIATION_RETAIN);
-        BOOL changed = NO;
-        id curVal = [(id<NISpotPM>)modifier value];
-        id adj = processSpotlightPMValue(self, modifier, curVal, &changed);
-        if (changed && origPMSetValue) {
-            BOOL prev = inSpotUpdate;
-            inSpotUpdate = YES;
-            origPMSetValue(modifier, @selector(setValue:), adj);
-            inSpotUpdate = prev;
+    if (!inSpotUpdate && modifier) {
+        BOOL shouldBind = isCandidateSpotlightTopLayer(self);
+        if (!shouldBind && trackedLayers && trackedLayers.count > 0 &&
+            [[(id<NISpotPM>)modifier keyPath] isEqualToString:@"opacity"]) {
+            NSWindow *win = hostingWindowForLayer(self, NULL, NULL);
+            if (isFluidWindow(win) && isAncestorOfAnyTrackedSDFInWindow(self, win))
+                shouldBind = YES;
+        }
+        if (shouldBind) {
+            NISpotPMBinding *b = [NISpotPMBinding new];
+            b->layer = self;
+            objc_setAssociatedObject(modifier, kSpotPMBindKey, b, OBJC_ASSOCIATION_RETAIN);
+            BOOL changed = NO;
+            id curVal = [(id<NISpotPM>)modifier value];
+            id adj = processSpotlightPMValue(self, modifier, curVal, &changed);
+            if (changed && origPMSetValue) {
+                BOOL prev = inSpotUpdate;
+                inSpotUpdate = YES;
+                origPMSetValue(modifier, @selector(setValue:), adj);
+                inSpotUpdate = prev;
+            }
         }
     }
     origAddPM(self, cmd, modifier);
@@ -1299,8 +1675,15 @@ static void niSpotRemPM(CALayer *self, SEL cmd, id modifier) {
             if (st) syncCompanionRadiiPM(self, st, 0.0, NO);
         }
         objc_setAssociatedObject(modifier, kSpotPMBindKey, nil, OBJC_ASSOCIATION_RETAIN);
-        if (!inSpotUpdate && isSDFElementLayer(self) && isSpotEarPMKeyPath(kp))
-            applySquaredTopCornersIfAttached(self);
+        if (!inSpotUpdate) {
+            if (isSDFElementLayer(self) && isSpotEarPMKeyPath(kp)) {
+                applySquaredTopCornersIfAttached(self);
+            } else if ([kp isEqualToString:@"opacity"] && trackedLayers && trackedLayers.count > 0) {
+                NSWindow *win = hostingWindowForLayer(self, NULL, NULL);
+                if (isFluidWindow(win) && isAncestorOfAnyTrackedSDFInWindow(self, win))
+                    syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
+            }
+        }
     }
 }
 
@@ -1333,7 +1716,8 @@ static void refreshFluidWindow(NSWindow *win) {
     CALayer *root = win.contentView.superview.layer ?: win.contentView.layer;
     if (!root) return;
     NSMutableSet<CALayer *> *visited = [NSMutableSet set];
-    walkAndSyncLayerTree(root, visited);
+    walkAndSyncLayerTreeImpl(root, visited);
+    syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
 }
 
 static void niSpotWinSetFrame(NSWindow *self, SEL cmd, NSRect frame, BOOL display) {
@@ -1385,15 +1769,23 @@ void NIUpdateSpotlightConfig(NIConfig config, os_log_t log) {
     [CATransaction setDisableActions:YES];
 
     NSMutableSet<CALayer *> *visited = [NSMutableSet set];
+    NSMutableSet<NSWindow *> *syncedWindows = [NSMutableSet set];
     for (NSWindow *win in [[NSApplication sharedApplication] windows]) {
         if (!isFluidWindow(win)) continue;
         CALayer *root = win.contentView.superview.layer ?: win.contentView.layer;
-        if (root) walkAndSyncLayerTree(root, visited);
+        if (root) walkAndSyncLayerTreeImpl(root, visited);
+        syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
+        [syncedWindows addObject:win];
     }
     for (CALayer *layer in [trackedLayers allObjects]) {
         if (![visited containsObject:layer]) {
             [visited addObject:layer];
-            applySquaredTopCornersIfAttached(layer);
+            applySquaredTopCornersIfAttachedImpl(layer, YES);
+        }
+        NSWindow *win = hostingWindowForLayer(layer, NULL, NULL);
+        if (isFluidWindow(win) && ![syncedWindows containsObject:win]) {
+            syncPrimarySpotlightEarsForWindow(win, nil, nil, nil);
+            [syncedWindows addObject:win];
         }
     }
 
@@ -1413,6 +1805,8 @@ BOOL NIInstallSpotlightHooks(NIConfig config, os_log_t log) {
     Class layerCls = [CALayer class];
     selSetCornerRadii = NSSelectorFromString(@"setCornerRadii:");
     selCornerRadii = NSSelectorFromString(@"cornerRadii");
+    selSDFOperation = NSSelectorFromString(@"operation");
+    selSDFEffect = NSSelectorFromString(@"effect");
     sdfElementClass = NSClassFromString(@"CASDFElementLayer");
 
     Method mRadius = class_getInstanceMethod(layerCls, @selector(setCornerRadius:));
@@ -1427,6 +1821,7 @@ BOOL NIInstallSpotlightHooks(NIConfig config, os_log_t log) {
     Method mAdd = class_getInstanceMethod(layerCls, @selector(addSublayer:));
     Method mIns = class_getInstanceMethod(layerCls, @selector(insertSublayer:atIndex:));
     Method mSetSubs = class_getInstanceMethod(layerCls, @selector(setSublayers:));
+    Method mRemSuper = class_getInstanceMethod(layerCls, @selector(removeFromSuperlayer));
     Method mAnim = class_getInstanceMethod(layerCls, @selector(addAnimation:forKey:));
     Method mWinFrame = class_getInstanceMethod([NSWindow class], @selector(setFrame:display:));
     Method mWinFrameAnim = class_getInstanceMethod([NSWindow class], @selector(setFrame:display:animate:));
@@ -1492,6 +1887,10 @@ BOOL NIInstallSpotlightHooks(NIConfig config, os_log_t log) {
         method_setImplementation(mRadiiSet, (IMP)niSpotSetCornerRadii);
     }
 
+    if (checkSig(mRemSuper, "v16@0:8")) {
+        origRemoveFromSuperlayer = (SpotRemoveFromSuperlayerIMP)method_getImplementation(mRemSuper);
+        method_setImplementation(mRemSuper, (IMP)niSpotRemoveFromSuperlayer);
+    }
     if (checkSig(mTransform, "v144@0:8{CATransform3D=dddddddddddddddd}16")) {
         origSetTransform = (SpotSetTransformIMP)method_getImplementation(mTransform);
         method_setImplementation(mTransform, (IMP)niSpotSetTransform);
@@ -1541,8 +1940,8 @@ BOOL NIInstallSpotlightHooks(NIConfig config, os_log_t log) {
     }
 
     atomic_store(&installed, true);
-    os_log(log, "Installed SpotlightHooks (cornerRadiiABI=%d sdfClass=%d matchCornerRadius=%d earRadius=%.1f pmHook=%d)",
-           hasRadiiABI, sdfElementClass != Nil, spotlightMatchCornerRadius, spotlightEarRadius, pmHooked);
+    os_log(log, "Installed SpotlightHooks (cornerRadiiABI=%d sdfClass=%d matchCornerRadius=%d earRadius=%.1f pmHook=%d remSuper=%d)",
+           hasRadiiABI, sdfElementClass != Nil, spotlightMatchCornerRadius, spotlightEarRadius, pmHooked, origRemoveFromSuperlayer != NULL);
 
     // Sync any already-created FluidWindows once AppKit finishes launching.
     dispatch_async(dispatch_get_main_queue(), ^{

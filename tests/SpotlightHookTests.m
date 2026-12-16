@@ -41,6 +41,16 @@ static CAShapeLayer *findEarLayer(CALayer *root) {
     return nil;
 }
 
+static int countEarLayers(CALayer *root) {
+    if (!root) return 0;
+    int count = 0;
+    if ([root isKindOfClass:[CAShapeLayer class]] && [root.name isEqualToString:@"LarpNotchSpotlightEars"])
+        count++;
+    for (CALayer *sub in root.sublayers)
+        count += countEarLayers(sub);
+    return count;
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -303,6 +313,140 @@ int main(void) {
         if (mainSDF.maskedCorners != expectedBottom || (hasSDFClass && earLayer.hidden)) {
             fprintf(stderr, "FAIL: NIUpdateSpotlightConfig ON did not re-square top corners & show ears\n");
             return 1;
+        }
+
+        // 8. Siri multi-SDF regression: 5 simultaneous top-bezel CASDFElementLayers (bleed shadow,
+        // gradient glow, primary glass, and 2 inner pulsing SDFs) must produce AT MOST ONE ear layer,
+        // matching the primary flush glass silhouette — never stacked ears or shadow bleed ears.
+        if (hasSDFClass) {
+            CALayer *siriGroup = [CALayer layer];
+            siriGroup.anchorPoint = CGPointZero;
+            siriGroup.position = CGPointMake(0.0, 0.0);
+            siriGroup.bounds = CGRectMake(0, 0, 620.0, 189.0);
+            [rootLayer addSublayer:siriGroup];
+
+            // 8a. Outset shadow-bleed SDF (560x120, bleeding -12 pt above screenTop) -> must NOT steal ears.
+            CALayer *bleedHost = [CALayer layer];
+            bleedHost.anchorPoint = CGPointZero;
+            bleedHost.position = CGPointMake(30.0, 20.0);
+            bleedHost.bounds = CGRectMake(0, 0, 560.0, 120.0);
+            [siriGroup addSublayer:bleedHost];
+            CALayer *bleedSDFContainer = [sdfLayerCls layer];
+            bleedSDFContainer.anchorPoint = CGPointZero;
+            bleedSDFContainer.bounds = CGRectMake(0, 0, 560.0, 120.0);
+            Class shadowEffCls = NSClassFromString(@"CASDFShadowEffect");
+            if (shadowEffCls && [bleedSDFContainer respondsToSelector:NSSelectorFromString(@"setEffect:")]) {
+                [bleedSDFContainer setValue:[shadowEffCls new] forKey:@"effect"];
+            }
+            [bleedHost addSublayer:bleedSDFContainer];
+            CALayer *bleedSDF = [elemCls layer];
+            bleedSDF.anchorPoint = CGPointZero;
+            bleedSDF.bounds = CGRectMake(0, 0, 560.0, 120.0);
+            bleedSDF.cornerRadius = 48.0;
+            [bleedSDFContainer addSublayer:bleedSDF];
+
+            // 8b. Flush gradient/glow SDF (540x106 at y=32, CASDFGradientEffect) -> auxiliary, must lose to primary 520.
+            CALayer *glowHost = [CALayer layer];
+            glowHost.anchorPoint = CGPointZero;
+            glowHost.position = CGPointMake(40.0, 32.0);
+            glowHost.bounds = CGRectMake(0, 0, 540.0, 106.0);
+            [siriGroup addSublayer:glowHost];
+            CALayer *glowSDFContainer = [sdfLayerCls layer];
+            glowSDFContainer.anchorPoint = CGPointZero;
+            glowSDFContainer.bounds = CGRectMake(0, 0, 540.0, 106.0);
+            Class gradEffCls = NSClassFromString(@"CASDFGradientEffect");
+            if (gradEffCls && [glowSDFContainer respondsToSelector:NSSelectorFromString(@"setEffect:")]) {
+                [glowSDFContainer setValue:[gradEffCls new] forKey:@"effect"];
+            }
+            [glowHost addSublayer:glowSDFContainer];
+            CALayer *glowSDF = [elemCls layer];
+            glowSDF.anchorPoint = CGPointZero;
+            glowSDF.bounds = CGRectMake(0, 0, 540.0, 106.0);
+            glowSDF.cornerRadius = 44.0;
+            [glowSDFContainer addSublayer:glowSDF];
+
+            // 8c. Two narrower concentric primary SDFs (504x100 and 486x94 at y=32).
+            CALayer *innerHostA = [CALayer layer];
+            innerHostA.anchorPoint = CGPointZero;
+            innerHostA.position = CGPointMake(58.0, 32.0);
+            innerHostA.bounds = CGRectMake(0, 0, 504.0, 100.0);
+            [siriGroup addSublayer:innerHostA];
+            CALayer *innerSDFA = [elemCls layer];
+            innerSDFA.anchorPoint = CGPointZero;
+            innerSDFA.bounds = CGRectMake(0, 0, 504.0, 100.0);
+            innerSDFA.cornerRadius = 42.0;
+            [innerHostA addSublayer:innerSDFA];
+
+            CALayer *innerHostB = [CALayer layer];
+            innerHostB.anchorPoint = CGPointZero;
+            innerHostB.position = CGPointMake(67.0, 32.0);
+            innerHostB.bounds = CGRectMake(0, 0, 486.0, 94.0);
+            [siriGroup addSublayer:innerHostB];
+            CALayer *innerSDFB = [elemCls layer];
+            innerSDFB.anchorPoint = CGPointZero;
+            innerSDFB.bounds = CGRectMake(0, 0, 486.0, 94.0);
+            innerSDFB.cornerRadius = 40.0;
+            [innerHostB addSublayer:innerSDFB];
+
+            int earCount = countEarLayers(rootLayer);
+            if (earCount != 1) {
+                fprintf(stderr, "FAIL: expected exactly 1 earLayer with 5 simultaneous SDFs, got %d\n", earCount);
+                return 1;
+            }
+            earLayer = findEarLayer(rootLayer);
+            if (!earLayer || earLayer.hidden || fabs(earLayer.bounds.size.width - 520.0) > 0.1) {
+                fprintf(stderr, "FAIL: multi-SDF primary selection wrong (earW=%.1f expected 520.0 hid=%d)\n",
+                        earLayer ? earLayer.bounds.size.width : -1.0, earLayer ? earLayer.hidden : -1);
+                return 1;
+            }
+
+            // 8d. Hiding an ancestor container (sdfWrapper) of mainSDF must immediately fall back to innerSDFA (504).
+            sdfWrapper.hidden = YES;
+            earCount = countEarLayers(rootLayer);
+            if (earCount != 1 || earLayer.hidden || fabs(earLayer.bounds.size.width - 504.0) > 0.1) {
+                fprintf(stderr, "FAIL: hiding ancestor sdfWrapper did not fall back to 504 (count=%d w=%.1f hid=%d)\n",
+                        earCount, earLayer.bounds.size.width, earLayer.hidden);
+                return 1;
+            }
+
+            // 8e. Setting opacity=0 on ancestor container innerHostA must fall back to innerSDFB (486).
+            innerHostA.opacity = 0.0f;
+            if (earLayer.hidden || fabs(earLayer.bounds.size.width - 486.0) > 0.1) {
+                fprintf(stderr, "FAIL: fading ancestor innerHostA did not fall back to 486 (w=%.1f hid=%d)\n",
+                        earLayer.bounds.size.width, earLayer.hidden);
+                return 1;
+            }
+
+            // 8f. Scaling innerSDFB by 0.9x symmetrically scales the ear layer to ~437.4 pt in host.
+            innerSDFB.anchorPoint = CGPointMake(0.5, 0.5);
+            innerSDFB.position = CGPointMake(243.0, 47.0);
+            innerSDFB.transform = CATransform3DMakeScale(0.9, 0.9, 1.0);
+            if (earLayer.hidden || fabs(earLayer.bounds.size.width - (486.0 * 0.9)) > 0.5) {
+                fprintf(stderr, "FAIL: scaled SDF did not scale earLayer symmetrically (w=%.2f expected %.2f)\n",
+                        earLayer.bounds.size.width, 486.0 * 0.9);
+                return 1;
+            }
+            innerSDFB.transform = CATransform3DIdentity;
+
+            // 8g. Calling removeFromSuperlayer on remaining active SDFs must leave zero visible/orphaned ears.
+            [innerSDFB removeFromSuperlayer];
+            [glowSDF removeFromSuperlayer];
+            [bleedSDF removeFromSuperlayer];
+            if (countEarLayers(rootLayer) > 1 || !earLayer.hidden) {
+                fprintf(stderr, "FAIL: removing all visible SDFs left visible/duplicate earLayer (count=%d hid=%d)\n",
+                        countEarLayers(rootLayer), earLayer.hidden);
+                return 1;
+            }
+
+            // 8h. Restoring sdfWrapper.hidden=NO brings mainSDF's single 520 ear cleanly back on barHost.
+            sdfWrapper.hidden = NO;
+            if (countEarLayers(rootLayer) != 1 || earLayer.hidden || earLayer.superlayer != barHost ||
+                fabs(earLayer.bounds.size.width - 520.0) > 0.1) {
+                fprintf(stderr, "FAIL: unhiding sdfWrapper did not restore mainSDF ear cleanly (count=%d w=%.1f hid=%d)\n",
+                        countEarLayers(rootLayer), earLayer.bounds.size.width, earLayer.hidden);
+                return 1;
+            }
+            [siriGroup removeFromSuperlayer];
         }
 
         printf("SpotlightHooks fixture passed (sdf=%s hasRadiiAPI=%d hasEars=%d)\n",
