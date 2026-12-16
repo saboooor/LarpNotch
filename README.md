@@ -4,28 +4,11 @@ Self-contained macOS app (`LarpNotch.app`) that brings Dynamic Island-style notc
 
 Also check out [LarpDot](https://larpdot.luminescent.dev) — a customizable Dynamic Island overlay for Android with music playback, live activities, and shareable presets.
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/notch-docked.png" alt="LarpNotch docked to the top bezel with concave ears" width="420">
-      <br><sub>Docked to the top bezel with concave ears</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/notch-floating-bubble.png" alt="Docked Live Activity with detached floating bubble" width="420">
-      <br><sub>Detached floating secondary bubble</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/notch-now-playing.png" alt="Expanded Now Playing Live Activity in the notch" width="420">
-      <br><sub>Expanded Now Playing width</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/notch-spotlight.png" alt="Siri and Spotlight Search or Ask pill in the notch" width="420">
-      <br><sub>Siri &amp; Spotlight in the notch</sub>
-    </td>
-  </tr>
-</table>
+<p align="center">
+  <img src="docs/images/demo.webp" alt="LarpNotch demo showing docked notch with concave ears, detached floating bubble, Spotlight integration, and expanded Now Playing" width="760">
+  <br>
+  <sub>Docked notch with concave ears, detached floating bubble, Spotlight integration, and expanded Now Playing</sub>
+</p>
 
 ## Requirements
 
